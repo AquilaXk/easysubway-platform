@@ -49,7 +49,7 @@ function render() {
   }
 }
 
-test("observability contract pins the compose network subnet and the active Service ClusterIP", () => {
+test("observability contract pins the compose network subnet and non-ClusterIP service coordinates", () => {
   const contract = observabilityContract();
   assert.equal(contract.schemaVersion, "PLATFORM_K3S_OBSERVABILITY_CONTRACT_V1");
   assert.equal(contract.artifactKind, "platform-k3s-observability-contract");
@@ -59,18 +59,20 @@ test("observability contract pins the compose network subnet and the active Serv
   assert.match(contract.composeNetwork.subnet, /^(?:\d{1,3}\.){3}\d{1,3}\/(?:[1-9]|[12]\d|3[0-2])$/);
   assert.equal(contract.activeService.name, "journey-active");
   assert.equal(contract.activeService.namespace, "easysubway-journey");
-  assert.match(contract.activeService.clusterIP, /^(?:\d{1,3}\.){3}\d{1,3}$/);
+  assert.equal(contract.activeService.clusterIP, undefined);
+  assert.equal(contract.activeService.serviceDns, "journey-active.easysubway-journey.svc.cluster.local");
+  assert.equal(contract.activeService.composeScrapeHost, "host.docker.internal");
   assert.equal(contract.activeService.port, 8080);
   assert.equal(contract.activeService.managementPort, 8081);
 });
 
-test("rendered active Service exposes HTTP and management ports and NetworkPolicy admits the compose subnet only on the management port", () => {
+test("rendered active Service omits mutable ClusterIP and NetworkPolicy admits the compose subnet only on the management port", () => {
   const contract = observabilityContract();
   const rendered = render();
   const active = rendered.activationPlan.activeServiceTemplate;
   assert.equal(active.metadata.name, contract.activeService.name);
   assert.equal(active.metadata.namespace, contract.activeService.namespace);
-  assert.equal(active.spec.clusterIP, contract.activeService.clusterIP);
+  assert.equal(active.spec.clusterIP, undefined);
   assert.deepEqual(active.spec.ports, [
     { name: "http", port: contract.activeService.port, protocol: "TCP", targetPort: contract.activeService.port, nodePort: 32080 },
     { name: "management", port: contract.activeService.managementPort, protocol: "TCP", targetPort: contract.activeService.managementPort },
@@ -117,17 +119,20 @@ test("rendered active Service exposes HTTP and management ports and NetworkPolic
   ]);
 });
 
-test("Prometheus backend probe and app metrics scrape target the rendered active Service management port", () => {
+test("Prometheus backend probe and app metrics scrape target the verified host Nginx binding without a hardcoded ClusterIP", () => {
   const contract = observabilityContract();
   const active = render().activationPlan.activeServiceTemplate;
   const managementPort = active.spec.ports.find(({ name }) => name === "management")?.port;
   assert.equal(managementPort, contract.activeService.managementPort);
-  const address = `${active.spec.clusterIP}:${managementPort}`;
+  assert.equal(active.spec.clusterIP, undefined);
+  const scrapeHost = contract.activeService.composeScrapeHost;
   const jobs = scrapeTargetsByJob(readText("infra/prometheus/prometheus.yml"));
 
-  assert.deepEqual(jobs.get("easysubway-backend"), [`http://${address}/actuator/health/readiness`]);
-  assert.deepEqual(jobs.get("backend_app_metrics"), [address]);
-  assert.equal(contract.activeService.clusterIP, active.spec.clusterIP);
+  assert.deepEqual(jobs.get("easysubway-backend"), [`http://${scrapeHost}/actuator/health/readiness`]);
+  assert.deepEqual(jobs.get("backend_app_metrics"), [scrapeHost]);
+  for (const target of [...jobs.get("easysubway-backend"), ...jobs.get("backend_app_metrics")]) {
+    assert.doesNotMatch(target, /\b10\.43\.\d+\.\d+\b/);
+  }
 });
 
 test("no Prometheus scrape target points at a compose backend that K3s activation drains", () => {

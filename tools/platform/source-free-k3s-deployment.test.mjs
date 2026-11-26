@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { access, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -405,7 +405,6 @@ function mockCandidateRenderPlan({
       applyDuringCandidatePreparation: false,
       activeServiceTemplate: {
         spec: {
-          clusterIP: OBSERVABILITY_CONTRACT.activeService.clusterIP,
           ports: [
             { name: "http", port: 8080, protocol: "TCP", targetPort: 8080, nodePort: 32080 },
             { name: "management", port: 8081, protocol: "TCP", targetPort: 8081 },
@@ -429,12 +428,15 @@ function createMockCommandRunner(rendered, createdSecrets = []) {
 test("activation keeps trusted readiness identity in ConfigMap and secrets out of evidence", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "k3s-protected-secret-"));
   const protectedToken = "p".repeat(32);
+  const protectedControlToken = "control-token-fixture-0000000001";
   const untrustedToken = "u".repeat(32);
+  const untrustedControlToken = "untrusted-control-token-00000001";
   const untrustedRevision = "0".repeat(40);
   const backendEnvironment = [
     "DATABASE_PASSWORD=private-test-value",
     "SAFE_FLAG=true",
     `EASYSUBWAY_JOURNEY_V3_READINESS_SERVICE_TOKEN=${untrustedToken}`,
+    `EASYSUBWAY_JOURNEY_V3_READINESS_CONTROL_TOKEN=${untrustedControlToken}`,
     `EASYSUBWAY_JOURNEY_V3_READINESS_DEPLOYMENT_REVISION=${untrustedRevision}`,
     "",
   ].join("\n");
@@ -449,6 +451,7 @@ test("activation keeps trusted readiness identity in ConfigMap and secrets out o
     request: activationRequest,
     commandRunner,
     serviceToken: protectedToken,
+    controlToken: protectedControlToken,
     fetchImpl: async () => { throw new Error("not invoked"); },
   });
   const verified = await activationEffects.verifyInputs();
@@ -463,12 +466,13 @@ test("activation keeps trusted readiness identity in ConfigMap and secrets out o
       DATABASE_PASSWORD: "private-test-value",
       SAFE_FLAG: "true",
       EASYSUBWAY_JOURNEY_V3_READINESS_SERVICE_TOKEN: protectedToken,
+      EASYSUBWAY_JOURNEY_V3_READINESS_CONTROL_TOKEN: protectedControlToken,
     },
   }]);
   for (const value of [activationRequest, verified, candidate]) {
     assert.doesNotMatch(
       JSON.stringify(value),
-      new RegExp(`${protectedToken}|${untrustedToken}|${untrustedRevision}`),
+      new RegExp(`${protectedToken}|${protectedControlToken}|${untrustedToken}|${untrustedControlToken}|${untrustedRevision}`),
     );
   }
   const ci = await readFile(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8");
@@ -640,9 +644,20 @@ test("Nginx cutover routes public health probes to resolved management target an
   const renderedHostK3s = renderK3sNginxConfig(Buffer.from(hostTemplate, "utf8"), { managementTarget: targetA });
   const renderedHostK3sText = renderedHostK3s.toString("utf8");
   assert.match(renderedHostK3sText, /upstream\s+easysubway_backend\s*\{[^}]*server\s+127\.0\.0\.1:32080;[^}]*keepalive\s+32;/s);
-  assert.equal(renderedHostK3sText.match(/proxy_pass http:\/\/easysubway_backend;/g)?.length, 4);
-  assert.equal(renderedHostK3sText.match(/proxy_pass http:\/\/10\.43\.22\.99:8081;/g)?.length, 2);
+  assert.equal(renderedHostK3sText.match(/proxy_pass http:\/\/easysubway_backend;/g)?.length, 8);
+  assert.equal(renderedHostK3sText.match(/proxy_pass http:\/\/10\.43\.22\.99:8081;/g)?.length, 4);
+  assert.match(renderedHostK3sText, /location\s*=\s*\/actuator\/prometheus[\s\S]*?allow 172\.18\.0\.0\/16;[\s\S]*?deny all;/);
   assert.deepEqual(renderK3sNginxConfig(renderedHostK3s, { managementTarget: targetA }), renderedHostK3s);
+  assert.throws(() => renderK3sNginxConfig(Buffer.from([
+    "upstream easysubway_backend { server 127.0.0.1:8080; keepalive 32; }",
+    "location = /actuator/health/readiness { proxy_pass http://127.0.0.1:8080; }",
+    "location = /actuator/health/liveness { proxy_pass http://127.0.0.1:8080; }",
+    "location = /actuator/prometheus { proxy_pass http://127.0.0.1:8080; }",
+    "location / { proxy_pass http://easysubway_backend; }",
+    "location = /admin/login { proxy_pass http://easysubway_backend; }",
+    "location = /operator/login { proxy_pass http://easysubway_backend; }",
+    "location = /api/v3/station-timetables/search { proxy_pass http://easysubway_backend; }",
+  ].join("\n")), { managementTarget: targetA }), /cutover contract/);
 
   const root = await mkdtemp(path.join(tmpdir(), "k3s-switch-nginx-kubectl-"));
   const activationRequest = await prepareStagedCandidateEnvironment({ root, backendEnvironment: "SAFE_FLAG=true\n" });
@@ -910,53 +925,682 @@ test("normalizePem strips quotes, unescapes newlines, and preserves exact PEM bo
   const normalized = normalizePem(rawQuotedEscaped);
   assert.equal(normalized, "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END PUBLIC KEY-----");
   assert.equal(normalizePem("   '-----BEGIN PUBLIC KEY-----\\nKEY\\n-----END PUBLIC KEY-----\\n'   "), "-----BEGIN PUBLIC KEY-----\nKEY\n-----END PUBLIC KEY-----");
+  assert.equal(normalizePem('"'), '"');
+  assert.equal(normalizePem("'"), "'");
   assert.equal(normalizePem(null), null);
   assert.equal(normalizePem(undefined), undefined);
 });
 
-test("activation normalizes quoted public key PEM and injects startup bundle properties into Secret", async () => {
-  const root = await mkdtemp(path.join(tmpdir(), "k3s-public-key-normalize-"));
-  const rawPem = "\"-----BEGIN PUBLIC KEY-----\\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\\n-----END PUBLIC KEY-----\\n\"";
-  const backendEnvironment = [
-    `EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM=${rawPem}`,
-    "SAFE_FLAG=true",
-    "",
-  ].join("\n");
-  const descriptor = {
-    publicationReceipt: { locator: { publicBaseUrl: "https://datapack.aquilaxk.site" } },
-    manifest: { keyId: "test-key-v1" },
+function canonicalJson(value) {
+  if (value === null) return "null";
+  if (typeof value === "boolean" || typeof value === "number") return String(value);
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  return `{${Object.keys(value)
+    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+    .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
+    .join(",")}}`;
+}
+
+function buildValidDescriptorAndBinding({
+  tupleSha256,
+  publicBaseUrl = "https://objectstorage.ap-seoul-1.oraclecloud.com/n/namespace/b/bucket/o",
+  keyId = "production-v1",
+  producerGitSha = "2b1390c1c764fde10b9da8ca8015a9252e5342fb",
+} = {}) {
+  const objectPaths = [
+    "compatibility.json",
+    "manifest.json",
+    "manifest.signing-input.json",
+    "payload/accessibility.sqlite.zst",
+    "payload/fare.sqlite.zst",
+    "payload/timetable.sqlite.zst",
+    "payload/topology.sqlite.zst",
+    "provenance.json",
+  ];
+  const objects = new Map([
+    ["compatibility.json", Buffer.from('{"backendMin":3}\n')],
+    ["manifest.signing-input.json", Buffer.from('{"manifestVersion":1}\n')],
+    ["payload/accessibility.sqlite.zst", Buffer.from("acc")],
+    ["payload/fare.sqlite.zst", Buffer.from("fare")],
+    ["payload/timetable.sqlite.zst", Buffer.from("tt")],
+    ["payload/topology.sqlite.zst", Buffer.from("topo")],
+    ["provenance.json", Buffer.from('{"source":"test"}\n')],
+  ]);
+  const componentDigests = {
+    accessibility: createHash("sha256").update(objects.get("payload/accessibility.sqlite.zst")).digest("hex"),
+    fare: createHash("sha256").update(objects.get("payload/fare.sqlite.zst")).digest("hex"),
+    timetable: createHash("sha256").update(objects.get("payload/timetable.sqlite.zst")).digest("hex"),
+    topology: createHash("sha256").update(objects.get("payload/topology.sqlite.zst")).digest("hex"),
   };
-  const descriptorPath = path.join(root, "server-route-bundle-publication-descriptor.json");
-  const activationRequest = await prepareStagedCandidateEnvironment({
-    root,
-    backendEnvironment,
-    extraFiles: [writeFile(descriptorPath, JSON.stringify(descriptor))],
-  });
-  const createdSecrets = [];
-  const rendered = mockCandidateRenderPlan({
-    activationRequest,
-    candidateToken: "c-1",
-    configName: "c-cfg",
-    secretName: "c-sec",
-    candidateDeploymentName: "c-dep",
-    candidateServiceName: "c-svc",
-  });
-  const commandRunner = createMockCommandRunner(rendered, createdSecrets);
-  const effects = createK3sJourneyActivationEffects({
-    request: activationRequest,
-    commandRunner,
-    serviceToken: "token".repeat(7),
-    fetchImpl: async () => { throw new Error("not invoked"); },
-  });
-  await effects.verifyInputs();
-  await effects.applyCandidate();
-  const expectedPem = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END PUBLIC KEY-----";
-  assert.equal(createdSecrets[0].stringData.EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM, expectedPem);
-  assert.equal(createdSecrets[0].stringData.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_PUBLIC_KEY_PEM, expectedPem);
-  assert.equal(createdSecrets[0].stringData.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_KEY_ID, "test-key-v1");
-  assert.equal(Object.keys(createdSecrets[0].stringData).some((key) => key.includes("TIMETABLE_SEED")), false);
+  const payloadInventory = ["accessibility", "fare", "timetable", "topology"]
+    .map((name) => {
+      const pathKey = `payload/${name}.sqlite.zst`;
+      const bytes = objects.get(pathKey);
+      return {
+        path: pathKey,
+        sizeBytes: bytes.length,
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+      };
+    })
+    .sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0));
+  const payloadSha256 = createHash("sha256").update(Buffer.from(canonicalJson(payloadInventory))).digest("hex");
+  const sourceSnapshotSetHash = "2".repeat(64);
+  const manifest = {
+    manifestVersion: 1,
+    artifactKind: "server-route-bundle",
+    bundleId: "bundle-current",
+    releaseSequence: 7,
+    stationSetSha256: "3".repeat(64),
+    payloadSha256,
+    topologySha256: componentDigests.topology,
+    timetableSha256: componentDigests.timetable,
+    accessibilitySha256: componentDigests.accessibility,
+    fareSha256: componentDigests.fare,
+    provenanceSha256: createHash("sha256").update(objects.get("provenance.json")).digest("hex"),
+    compatibilitySha256: createHash("sha256").update(objects.get("compatibility.json")).digest("hex"),
+    serviceTimezone: "Asia/Seoul",
+    activeFrom: "2026-08-11T09:00:00.000+09:00",
+    freshUntil: "2026-08-18T09:00:00.000+09:00",
+    schemaCompatibility: { backendMin: 3, backendMax: 3 },
+    keyId,
+    signature: {
+      algorithm: "rsa-sha256-server-route-bundle-v1",
+      value: "fixture-signature",
+    },
+  };
+  const manifestBytes = Buffer.from(canonicalJson(manifest));
+  objects.set("manifest.json", manifestBytes);
+  const manifestSha256 = createHash("sha256").update(manifestBytes).digest("hex");
+  const objectPrefix = `server-route-bundles/v1/${"4".repeat(64)}/`;
+  const receiptPayload = {
+    schemaVersion: 1,
+    artifactKind: "server-route-bundle-publication-receipt",
+    repository: {
+      name: "AquilaXk/easysubway-data",
+      gitSha: producerGitSha,
+    },
+    candidate: {
+      bundleId: manifest.bundleId,
+      releaseSequence: manifest.releaseSequence,
+      stationSetSha256: manifest.stationSetSha256,
+      sourceSnapshotSetHash,
+      signingInputSha256: createHash("sha256").update(objects.get("manifest.signing-input.json")).digest("hex"),
+      signedManifestRawSha256: manifestSha256,
+      payloadRootSha256: manifest.payloadSha256,
+      componentInventorySha256: manifest.payloadSha256,
+      componentDigests,
+      activeFrom: manifest.activeFrom,
+      freshUntil: manifest.freshUntil,
+      keyId: manifest.keyId,
+      prePublicationFinalSha256: "5".repeat(64),
+    },
+    locator: {
+      publicBaseUrl,
+      objectPrefix,
+    },
+    objects: objectPaths.map((entryPath) => ({
+      path: entryPath,
+      objectKey: `${objectPrefix}${entryPath}`,
+      sizeBytes: objects.get(entryPath).length,
+      sha256: createHash("sha256").update(objects.get(entryPath)).digest("hex"),
+    })),
+  };
+  const receipt = {
+    ...receiptPayload,
+    receiptSha256: createHash("sha256").update(Buffer.from(canonicalJson(receiptPayload))).digest("hex"),
+  };
+  const descriptorPayload = {
+    schemaVersion: 2,
+    artifactKind: "server-route-bundle-publication-descriptor",
+    producer: {
+      repository: "AquilaXk/easysubway-data",
+      gitSha: producerGitSha,
+    },
+    manifest,
+    sourceSnapshotSetHash,
+    publicationReceipt: receipt,
+    release: {
+      result: "GO",
+      finalSha256: "6".repeat(64),
+      finalRawSha256: "7".repeat(64),
+      publicationReceiptSha256: receipt.receiptSha256,
+      publicationReceiptRawSha256: createHash("sha256").update(Buffer.from(canonicalJson(receipt))).digest("hex"),
+      promotionEvidenceSha256: "8".repeat(64),
+    },
+  };
+  const descriptor = {
+    ...descriptorPayload,
+    descriptorSha256: createHash("sha256").update(Buffer.from(canonicalJson(descriptorPayload))).digest("hex"),
+  };
+  const serverRouteBundleDigest = `sha256:${manifestSha256}`;
+  const descriptorBinding = {
+    schemaVersion: "PLATFORM_SERVER_ROUTE_BUNDLE_DESCRIPTOR_BINDING_V1",
+    artifactKind: "platform-server-route-bundle-descriptor-binding",
+    descriptorSha256: descriptor.descriptorSha256,
+    producerGitSha,
+    tupleSha256,
+    serverRouteBundleDigest,
+  };
+  return {
+    descriptor,
+    descriptorText: canonicalJson(descriptor),
+    descriptorBinding,
+    descriptorBindingText: `${JSON.stringify(descriptorBinding)}\n`,
+    serverRouteBundleDigest,
+  };
+}
+
+async function prepareStagedDescriptorEnvironment({
+  root,
+  backendEnvironment,
+  descriptorText,
+  descriptorBindingText,
+  serverRouteBundleDigest,
+  customDescriptorBindingPath,
+  omitDescriptorBinding = false,
+}) {
+  const activationRequest = request(root);
+  if (customDescriptorBindingPath) {
+    activationRequest.descriptorBindingPath = customDescriptorBindingPath;
+  }
+  if (serverRouteBundleDigest) {
+    activationRequest.releaseTuple.serverRouteBundleDigest = serverRouteBundleDigest;
+  }
+  activationRequest.platformBundle = await writePlatformBundle(root);
+  delete activationRequest.platformBundle.bundleRoot;
+  const runtimeBytes = await readFile(new URL(
+    "../../contracts/release/platform-k3s-runtime-contract.json", import.meta.url,
+  ));
+  activationRequest.runtimeContractSha256 = sha256(runtimeBytes);
+  const candidateInput = {
+    tupleSha256: activationRequest.releaseTuple.tupleSha256,
+    candidateGeneration: activationRequest.candidateGeneration,
+    trafficGeneration: activationRequest.trafficGeneration,
+    secretIdentity: sha256(backendEnvironment),
+    nodeInternalIp: "10.0.0.17",
+  };
+  const writes = [
+    writeFile(activationRequest.candidateInputPath, JSON.stringify(candidateInput)),
+    writeFile(activationRequest.backendEnvPath, backendEnvironment),
+  ];
+  if (descriptorText !== undefined) {
+    writes.push(writeFile(
+      path.join(path.dirname(activationRequest.tuplePath), "server-route-bundle-publication-descriptor.json"),
+      descriptorText,
+    ));
+  }
+  if (!omitDescriptorBinding && descriptorBindingText !== undefined) {
+    writes.push(writeFile(activationRequest.descriptorBindingPath, descriptorBindingText));
+  }
+  await Promise.all(writes);
+  return activationRequest;
+}
+
+test("activation normalizes quoted public key PEM and binds descriptor-binding.json independently of mobile datapack settings", async () => {
+  const { publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const expectedPem = publicKey.export({ type: "spki", format: "pem" }).trim();
+  const quotedEscapedPem = `"${expectedPem.replace(/\n/g, "\\n")}\\n"`;
+  const ociBaseUrl = "https://objectstorage.ap-seoul-1.oraclecloud.com/n/namespace/b/bucket/o";
+
+  for (const [label, extraEnv, expectDatapackPem] of [
+    [
+      "mobile datapack URL and keyId differ from OCI descriptor",
+      [
+        `EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM=${quotedEscapedPem}`,
+        "EASYSUBWAY_DATAPACK_SIGNING_KEY_ID=mobile-datapack-key-v1",
+        "EASYSUBWAY_DATAPACK_CATALOG_BASE_URL=https://datapack.aquilaxk.site",
+      ],
+      expectedPem,
+    ],
+    [
+      "mobile datapack catalog variables omitted with datapack signing key PEM only",
+      [
+        `EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM=${quotedEscapedPem}`,
+      ],
+      expectedPem,
+    ],
+    [
+      "mobile datapack catalog variables omitted with startup key PEM",
+      [
+        `EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_PUBLIC_KEY_PEM=${quotedEscapedPem}`,
+      ],
+      undefined,
+    ],
+    [
+      "explicit startup trusted baseUrl and keyId match OCI descriptor",
+      [
+        `EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_PUBLIC_KEY_PEM=${quotedEscapedPem}`,
+        `EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_TRUSTED_RAW_DESCRIPTOR_BASE_URL=${ociBaseUrl}/`,
+        "EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_KEY_ID=production-v1",
+      ],
+      undefined,
+    ],
+  ]) {
+    const root = await mkdtemp(path.join(tmpdir(), "k3s-descriptor-bind-ok-"));
+    try {
+      const backendEnvironment = [
+        ...extraEnv,
+        "EASYSUBWAY_TRUSTED_PROXY_CIDRS=172.16.0.0/12",
+        "SAFE_FLAG=true",
+        "",
+      ].join("\n");
+      const tupleSha256 = request(root).releaseTuple.tupleSha256;
+      const bundle = buildValidDescriptorAndBinding({
+        tupleSha256,
+        publicBaseUrl: ociBaseUrl,
+        keyId: "production-v1",
+      });
+      const customBindingPath = path.join(root, "staged-custom", "descriptor-binding.json");
+      await mkdir(path.dirname(customBindingPath), { recursive: true });
+      const activationRequest = await prepareStagedDescriptorEnvironment({
+        root,
+        backendEnvironment,
+        descriptorText: bundle.descriptorText,
+        descriptorBindingText: bundle.descriptorBindingText,
+        serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        customDescriptorBindingPath: customBindingPath,
+      });
+      await writeFile(
+        path.join(path.dirname(activationRequest.tuplePath), "descriptor-binding.json"),
+        '{"tampered":true}\n',
+      );
+      const createdSecrets = [];
+      const rendered = mockCandidateRenderPlan({
+        activationRequest,
+        candidateToken: "c-1",
+        configName: "c-cfg",
+        secretName: "c-sec",
+        candidateDeploymentName: "c-dep",
+        candidateServiceName: "c-svc",
+      });
+      const commandRunner = createMockCommandRunner(rendered, createdSecrets);
+      const effects = createK3sJourneyActivationEffects({
+        request: activationRequest,
+        commandRunner,
+        serviceToken: "token".repeat(7),
+        fetchImpl: async () => { throw new Error("not invoked"); },
+      });
+      await effects.verifyInputs();
+      await effects.applyCandidate();
+      const secretData = createdSecrets[0].stringData;
+      assert.equal(secretData.EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM, expectDatapackPem, label);
+      assert.equal(secretData.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_PUBLIC_KEY_PEM, expectedPem, label);
+      assert.equal(secretData.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_KEY_ID, "production-v1", label);
+      assert.equal(secretData.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_TRUSTED_RAW_DESCRIPTOR_BASE_URL, ociBaseUrl, label);
+      assert.equal(secretData.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_ACTIVATION_REQUEST_IDENTITY, tupleSha256, label);
+      assert.equal(
+        secretData.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_DESCRIPTOR_BASE64,
+        Buffer.from(bundle.descriptorText, "utf8").toString("base64"),
+        label,
+      );
+      assert.equal(
+        secretData.EASYSUBWAY_TRUSTED_PROXY_CIDRS,
+        "172.16.0.0/12,10.42.0.0/16,10.0.0.17/32,127.0.0.1/32",
+        label,
+      );
+      assert.equal(Object.keys(secretData).some((key) => key.includes("TIMETABLE_SEED")), false, label);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
   const runnerSource = await readFile(new URL("./run-k3s-journey-activation.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(runnerSource, /TIMETABLE_SEED/u);
+});
+
+test("activation fails closed on weak remember-me key, missing/tampered descriptor-binding.json, descriptor mismatch, or weak/invalid RSA public key", async () => {
+  const weakKeyRoot = await mkdtemp(path.join(tmpdir(), "k3s-weak-remember-me-"));
+  try {
+    const weakRequest = await prepareStagedCandidateEnvironment({
+      root: weakKeyRoot,
+      backendEnvironment: [
+        "EASYSUBWAY_DATASOURCE_URL=jdbc:postgresql://postgres:5432/easysubway",
+        "EASYSUBWAY_ADMIN_PASSWORD=admin-password",
+        "EASYSUBWAY_ADMIN_REMEMBER_ME_KEY=too-short",
+        "",
+      ].join("\n"),
+    });
+    const weakRendered = mockCandidateRenderPlan({ activationRequest: weakRequest });
+    const weakEffects = createK3sJourneyActivationEffects({
+      request: weakRequest,
+      commandRunner: createMockCommandRunner(weakRendered, []),
+      serviceToken: "token".repeat(7),
+      fetchImpl: async () => { throw new Error("not invoked"); },
+    });
+    await weakEffects.verifyInputs();
+    await assert.rejects(() => weakEffects.applyCandidate(), /EASYSUBWAY_ADMIN_REMEMBER_ME_KEY/);
+  } finally {
+    await rm(weakKeyRoot, { recursive: true, force: true });
+  }
+
+  const validRsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey
+    .export({ type: "spki", format: "pem" }).trim();
+  const weakRsa1024 = generateKeyPairSync("rsa", { modulusLength: 1024 }).publicKey
+    .export({ type: "spki", format: "pem" }).trim();
+  const ecPublicKey = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).publicKey
+    .export({ type: "spki", format: "pem" }).trim();
+  const pkcs1Rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey
+    .export({ type: "pkcs1", format: "pem" }).trim();
+  const ociBaseUrl = "https://objectstorage.ap-seoul-1.oraclecloud.com/n/namespace/b/bucket/o";
+  const baseTupleSha256 = request("/tmp/placeholder").releaseTuple.tupleSha256;
+
+  const failureCases = [
+    [
+      "missing descriptor-binding.json when descriptor is present",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256 });
+        return {
+          backendEnv: `EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM="${validRsa.replace(/\n/g, "\\n")}"\n`,
+          descriptorText: bundle.descriptorText,
+          omitDescriptorBinding: true,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "descriptor-binding.json present without publication descriptor",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256 });
+        return {
+          backendEnv: `EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM="${validRsa.replace(/\n/g, "\\n")}"\n`,
+          descriptorText: undefined,
+          descriptorBindingText: bundle.descriptorBindingText,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "descriptor-binding.json descriptorSha256 mismatch",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256 });
+        const tampered = { ...bundle.descriptorBinding, descriptorSha256: "9".repeat(64) };
+        return {
+          backendEnv: `EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM="${validRsa.replace(/\n/g, "\\n")}"\n`,
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: `${JSON.stringify(tampered)}\n`,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "descriptor-binding.json tupleSha256 mismatch",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256 });
+        const tampered = { ...bundle.descriptorBinding, tupleSha256: digest("9") };
+        return {
+          backendEnv: `EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM="${validRsa.replace(/\n/g, "\\n")}"\n`,
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: `${JSON.stringify(tampered)}\n`,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "descriptor-binding.json serverRouteBundleDigest mismatch",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256 });
+        const tampered = { ...bundle.descriptorBinding, serverRouteBundleDigest: digest("9") };
+        return {
+          backendEnv: `EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM="${validRsa.replace(/\n/g, "\\n")}"\n`,
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: `${JSON.stringify(tampered)}\n`,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "descriptor-binding.json extra field rejected",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256 });
+        const tampered = { ...bundle.descriptorBinding, extra: "unexpected" };
+        return {
+          backendEnv: `EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM="${validRsa.replace(/\n/g, "\\n")}"\n`,
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: `${JSON.stringify(tampered)}\n`,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "descriptor-binding.json producerGitSha mismatch",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256 });
+        const tampered = { ...bundle.descriptorBinding, producerGitSha: "9".repeat(40) };
+        return {
+          backendEnv: `EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM="${validRsa.replace(/\n/g, "\\n")}"\n`,
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: `${JSON.stringify(tampered)}\n`,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "descriptor-binding.json schemaVersion mismatch",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256 });
+        const tampered = { ...bundle.descriptorBinding, schemaVersion: "PLATFORM_SERVER_ROUTE_BUNDLE_DESCRIPTOR_BINDING_V0" };
+        return {
+          backendEnv: `EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM="${validRsa.replace(/\n/g, "\\n")}"\n`,
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: `${JSON.stringify(tampered)}\n`,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "descriptor-binding.json reordered keys rejected",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256 });
+        const reordered = {
+          tupleSha256: bundle.descriptorBinding.tupleSha256,
+          schemaVersion: bundle.descriptorBinding.schemaVersion,
+          artifactKind: bundle.descriptorBinding.artifactKind,
+          descriptorSha256: bundle.descriptorBinding.descriptorSha256,
+          producerGitSha: bundle.descriptorBinding.producerGitSha,
+          serverRouteBundleDigest: bundle.descriptorBinding.serverRouteBundleDigest,
+        };
+        return {
+          backendEnv: `EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM="${validRsa.replace(/\n/g, "\\n")}"\n`,
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: `${JSON.stringify(reordered)}\n`,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "descriptor and binding serverRouteBundleDigest mismatch against releaseTuple",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256 });
+        return {
+          backendEnv: `EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM="${validRsa.replace(/\n/g, "\\n")}"\n`,
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: bundle.descriptorBindingText,
+          serverRouteBundleDigest: digest("9"),
+        };
+      },
+    ],
+    [
+      "descriptor manifest.keyId starting with dot rejected fail closed",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256, keyId: ".prod-v1" });
+        return {
+          backendEnv: `EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM="${validRsa.replace(/\n/g, "\\n")}"\n`,
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: bundle.descriptorBindingText,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "malformed descriptor JSON",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256 });
+        return {
+          backendEnv: `EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM="${validRsa.replace(/\n/g, "\\n")}"\n`,
+          descriptorText: "{not-json",
+          descriptorBindingText: bundle.descriptorBindingText,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "descriptor failing inspectServerRouteBundlePublicationDescriptor locator policy",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({
+          tupleSha256: baseTupleSha256,
+          publicBaseUrl: "https://evil.example.com",
+        });
+        return {
+          backendEnv: `EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM="${validRsa.replace(/\n/g, "\\n")}"\n`,
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: bundle.descriptorBindingText,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "explicit startup trusted baseUrl mismatch",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256, publicBaseUrl: ociBaseUrl });
+        return {
+          backendEnv: [
+            `EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_PUBLIC_KEY_PEM="${validRsa.replace(/\n/g, "\\n")}"`,
+            "EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_TRUSTED_RAW_DESCRIPTOR_BASE_URL=https://evil.example.com",
+            "",
+          ].join("\n"),
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: bundle.descriptorBindingText,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "explicit startup keyId mismatch",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256, keyId: "production-v1" });
+        return {
+          backendEnv: [
+            `EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_PUBLIC_KEY_PEM="${validRsa.replace(/\n/g, "\\n")}"`,
+            "EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_KEY_ID=rogue-key",
+            "",
+          ].join("\n"),
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: bundle.descriptorBindingText,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "missing startup public key PEM when descriptor is present",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256 });
+        return {
+          backendEnv: "SAFE_FLAG=true\n",
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: bundle.descriptorBindingText,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "whitespace-only datapack public key PEM when descriptor is present",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256 });
+        return {
+          backendEnv: 'EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM="   "\n',
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: bundle.descriptorBindingText,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "weak 1024-bit RSA public key PEM in datapack signing key",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256 });
+        return {
+          backendEnv: `EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM="${weakRsa1024.replace(/\n/g, "\\n")}"\n`,
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: bundle.descriptorBindingText,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "weak 1024-bit RSA public key PEM in startup current key",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256 });
+        return {
+          backendEnv: `EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_PUBLIC_KEY_PEM="${weakRsa1024.replace(/\n/g, "\\n")}"\n`,
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: bundle.descriptorBindingText,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "non-RSA EC public key PEM",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256 });
+        return {
+          backendEnv: `EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_PUBLIC_KEY_PEM="${ecPublicKey.replace(/\n/g, "\\n")}"\n`,
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: bundle.descriptorBindingText,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "PKCS#1 RSA public key PEM instead of SPKI",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256 });
+        return {
+          backendEnv: `EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM="${pkcs1Rsa.replace(/\n/g, "\\n")}"\n`,
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: bundle.descriptorBindingText,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+    [
+      "truncated dummy public key PEM",
+      () => {
+        const bundle = buildValidDescriptorAndBinding({ tupleSha256: baseTupleSha256 });
+        return {
+          backendEnv: "EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM=\"-----BEGIN PUBLIC KEY-----\\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\\n-----END PUBLIC KEY-----\\n\"\n",
+          descriptorText: bundle.descriptorText,
+          descriptorBindingText: bundle.descriptorBindingText,
+          serverRouteBundleDigest: bundle.serverRouteBundleDigest,
+        };
+      },
+    ],
+  ];
+
+  for (const [label, buildCase] of failureCases) {
+    const descRoot = await mkdtemp(path.join(tmpdir(), "k3s-desc-fail-"));
+    try {
+      const scenario = buildCase();
+      const descRequest = await prepareStagedDescriptorEnvironment({
+        root: descRoot,
+        backendEnvironment: scenario.backendEnv,
+        descriptorText: scenario.descriptorText,
+        descriptorBindingText: scenario.descriptorBindingText,
+        serverRouteBundleDigest: scenario.serverRouteBundleDigest,
+        omitDescriptorBinding: scenario.omitDescriptorBinding === true,
+      });
+      const descRendered = mockCandidateRenderPlan({ activationRequest: descRequest });
+      const descEffects = createK3sJourneyActivationEffects({
+        request: descRequest,
+        commandRunner: createMockCommandRunner(descRendered, []),
+        serviceToken: "token".repeat(7),
+        fetchImpl: async () => { throw new Error("not invoked"); },
+      });
+      await descEffects.verifyInputs();
+      await assert.rejects(() => descEffects.applyCandidate(), `${label} must fail closed`);
+    } finally {
+      await rm(descRoot, { recursive: true, force: true });
+    }
+  }
 });
 
 test("activateCandidate sends tupleSha256 as activationRequestIdentity matching candidate startup configuration", async () => {
@@ -1223,13 +1867,13 @@ function assertNoK3sMutation(commands) {
   }
 }
 
-test("verifyRuntime binds the compose subnet and existing active ClusterIP to the observability contract", async () => {
+test("verifyRuntime binds the compose subnet and accepts any dynamically allocated active ClusterIP", async () => {
   const commands = [];
   const effects = await runtimeObservabilityEffects(
     await mkdtemp(path.join(tmpdir(), "k3s-runtime-observability-")),
     {
       subnetConfig: [{ Subnet: OBSERVABILITY_CONTRACT.composeNetwork.subnet, Gateway: "172.18.0.1" }],
-      activeService: activeServiceWithClusterIp(OBSERVABILITY_CONTRACT.activeService.clusterIP),
+      activeService: activeServiceWithClusterIp("10.43.11.187"),
       commands,
     },
   );
@@ -1240,18 +1884,20 @@ test("verifyRuntime binds the compose subnet and existing active ClusterIP to th
   assertNoK3sMutation(commands);
 });
 
-test("verifyRuntime accepts a missing active Service that activation will create with the pinned ClusterIP", async () => {
-  const commands = [];
-  const effects = await runtimeObservabilityEffects(
-    await mkdtemp(path.join(tmpdir(), "k3s-runtime-observability-absent-")),
-    {
-      subnetConfig: [{ Subnet: OBSERVABILITY_CONTRACT.composeNetwork.subnet }],
-      activeService: undefined,
-      commands,
-    },
-  );
-  await effects.verifyRuntime();
-  assertNoK3sMutation(commands);
+test("verifyRuntime accepts a missing active Service or a different live ClusterIP assigned by K3s", async () => {
+  for (const activeService of [undefined, activeServiceWithClusterIp("10.43.0.99")]) {
+    const commands = [];
+    const effects = await runtimeObservabilityEffects(
+      await mkdtemp(path.join(tmpdir(), "k3s-runtime-observability-dynamic-")),
+      {
+        subnetConfig: [{ Subnet: OBSERVABILITY_CONTRACT.composeNetwork.subnet }],
+        activeService,
+        commands,
+      },
+    );
+    await effects.verifyRuntime();
+    assertNoK3sMutation(commands);
+  }
 });
 
 test("verifyRuntime fails closed when the compose network subnet drifts from the NetworkPolicy contract", async () => {
@@ -1266,7 +1912,7 @@ test("verifyRuntime fails closed when the compose network subnet drifts from the
       await mkdtemp(path.join(tmpdir(), "k3s-runtime-subnet-drift-")),
       {
         subnetConfig,
-        activeService: activeServiceWithClusterIp(OBSERVABILITY_CONTRACT.activeService.clusterIP),
+        activeService: activeServiceWithClusterIp("10.43.11.187"),
         commands,
       },
     );
@@ -1279,26 +1925,24 @@ test("verifyRuntime fails closed when the compose network subnet drifts from the
   }
 });
 
-test("verifyRuntime fails closed when the live active Service ClusterIP drifts from the Prometheus target", async () => {
+test("verifyRuntime fails closed when the existing active Service lacks a valid IPv4 ClusterIP", async () => {
   const commands = [];
   const effects = await runtimeObservabilityEffects(
-    await mkdtemp(path.join(tmpdir(), "k3s-runtime-clusterip-drift-")),
+    await mkdtemp(path.join(tmpdir(), "k3s-runtime-clusterip-invalid-")),
     {
       subnetConfig: [{ Subnet: OBSERVABILITY_CONTRACT.composeNetwork.subnet }],
-      activeService: activeServiceWithClusterIp("10.43.0.99"),
+      activeService: activeServiceWithClusterIp("None"),
       commands,
     },
   );
   await assert.rejects(effects.verifyRuntime(), (error) => {
-    assert.equal(error.message,
-      "active Service ClusterIP does not match the observability contract: " +
-      `expected ${OBSERVABILITY_CONTRACT.activeService.clusterIP}, observed 10.43.0.99`);
+    assert.equal(error.message, "active Service ClusterIP is invalid: None");
     return true;
   });
   assertNoK3sMutation(commands);
 });
 
-test("applyCandidate rejects a render whose NetworkPolicy or active ClusterIP drifts from the contract before apply", async () => {
+test("applyCandidate rejects a render whose NetworkPolicy drifts or that hardcodes active ClusterIP before apply", async () => {
   for (const mutate of [
     (plan) => { plan.activationPlan.activeServiceTemplate.spec.clusterIP = "10.43.0.99"; },
     (plan) => { plan.activationPlan.activeServiceTemplate.spec.ports = [{ name: "http", port: 8080, protocol: "TCP", targetPort: 8080, nodePort: 32080 }]; },
@@ -1424,7 +2068,7 @@ test("orchestrated activation leaves same-named objects untouched when the Confi
   const commands = [];
   const runtimeRunner = runtimeObservabilityRunner({
     subnetConfig: [{ Subnet: OBSERVABILITY_CONTRACT.composeNetwork.subnet }],
-    activeService: activeServiceWithClusterIp(OBSERVABILITY_CONTRACT.activeService.clusterIP),
+    activeService: activeServiceWithClusterIp("10.43.11.187"),
     commands: [],
   });
   const collisionRunner = existingConfigMapRunner(rendered, {
@@ -1555,5 +2199,138 @@ test("runPublicSmoke verifies active readiness over publicBaseUrl and binds cana
     smoke.evidenceDigest,
     sha256(Buffer.from(`${digest("c")}\n${"e".repeat(64)}\n`, "utf8")),
   );
+});
+
+test("read-only readiness uses serviceToken while canary and activation use controlToken", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "k3s-token-split-"));
+  const readToken = "r".repeat(32);
+  const controlToken = "x".repeat(32);
+  const activationRequest = await prepareStagedCandidateEnvironment({
+    root,
+    backendEnvironment: "SAFE_FLAG=true\n",
+  });
+  activationRequest.canary = {
+    canaryRequestIdentity: "candidate-canary-1",
+    requestId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    originStationId: "subway-seoul-150",
+    destinationStationId: "subway-seoul-222",
+    mobilityProfile: "STEP_FREE",
+    constraintMode: "REQUIRE_STEP_FREE",
+    maxTransfers: 2,
+    alternativeCount: 1,
+  };
+  const tuple = activationRequest.releaseTuple;
+  const computedTupleSha256 = sha256(Buffer.from([
+    tuple.backendImageDigest,
+    tuple.backendConfigDigest,
+    tuple.journeyContractDigest,
+    tuple.serverRouteBundleDigest,
+    tuple.deploymentRevision,
+    tuple.environmentIdentity,
+  ].join("\n") + "\n", "utf8"));
+  activationRequest.releaseTuple.tupleSha256 = computedTupleSha256;
+  await writeFile(
+    activationRequest.tuplePath,
+    `${JSON.stringify(activationRequest.releaseTuple, null, 2)}\n`,
+  );
+  assert.throws(() => createK3sJourneyActivationEffects({
+    request: activationRequest,
+    commandRunner: async () => ({ stdout: Buffer.alloc(0) }),
+    serviceToken: readToken,
+    controlToken: readToken,
+    fetchImpl: async () => { throw new Error("not invoked"); },
+  }), K3sJourneyActivationError);
+
+  const authHeaders = [];
+  const effects = createK3sJourneyActivationEffects({
+    request: activationRequest,
+    commandRunner: async () => ({ stdout: Buffer.alloc(0) }),
+    serviceToken: readToken,
+    controlToken,
+    fetchImpl: async (url, options = {}) => {
+      const target = String(url);
+      authHeaders.push({ url: target, authorization: options.headers?.Authorization });
+      if (target.endsWith("/internal/v1/journey/canary")) {
+        const cmd = JSON.parse(options.body);
+        const passed = {
+          schemaVersion: 1,
+          artifactKind: "journey-v3-candidate-canary-result",
+          canaryRequestIdentity: cmd.canaryRequestIdentity,
+          requestId: cmd.requestId,
+          candidateManifestSha256: cmd.candidateManifestSha256,
+          candidateGeneration: cmd.candidateGeneration,
+          bundleId: "bundle-1",
+          bundleReleaseSequence: 1,
+          queryId: cmd.requestId,
+          capturedAt: new Date().toISOString(),
+          passed: true,
+          legacyGraphSuccessCount: 0,
+          localRouteInvocationCount: 0,
+          staleJourneyServedCount: 0,
+          alternateEndpointSuccessCount: 0,
+        };
+        const fields = [
+          "schemaVersion", "artifactKind", "canaryRequestIdentity", "requestId",
+          "candidateManifestSha256", "candidateGeneration", "bundleId",
+          "bundleReleaseSequence", "queryId", "capturedAt", "passed",
+          "legacyGraphSuccessCount", "localRouteInvocationCount",
+          "staleJourneyServedCount", "alternateEndpointSuccessCount",
+        ];
+        const canonical = fields
+          .flatMap((field) => [field, String(passed[field])])
+          .map((entry) => `${Buffer.byteLength(entry, "utf8")}:${entry}`)
+          .join("");
+        passed.evidenceSha256 = createHash("sha256").update(canonical, "utf8").digest("hex");
+        return new Response(JSON.stringify(passed), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "cache-control": "no-store",
+          },
+        });
+      }
+      const readiness = target.endsWith("/candidate")
+        ? {
+          releaseTupleSha256: activationRequest.releaseTuple.tupleSha256.slice(7),
+          backendImageDigest: activationRequest.releaseTuple.backendImageDigest,
+          backendConfigSha256: activationRequest.releaseTuple.backendConfigDigest.slice(7),
+          journeyContractSha256: activationRequest.releaseTuple.journeyContractDigest.slice(7),
+          routeBundleManifestSha256: activationRequest.releaseTuple.serverRouteBundleDigest.slice(7),
+          generation: activationRequest.candidateGeneration,
+          evidenceSha256: "e".repeat(64),
+          warmed: true,
+          ready: true,
+        }
+        : {
+          releaseTupleSha256: activationRequest.releaseTuple.tupleSha256.slice(7),
+          backendImageDigest: activationRequest.releaseTuple.backendImageDigest,
+          backendConfigSha256: activationRequest.releaseTuple.backendConfigDigest.slice(7),
+          journeyContractSha256: activationRequest.releaseTuple.journeyContractDigest.slice(7),
+          routeBundleManifestSha256: activationRequest.releaseTuple.serverRouteBundleDigest.slice(7),
+          generation: activationRequest.candidateGeneration,
+          evidenceSha256: "e".repeat(64),
+          trafficGeneration: activationRequest.trafficGeneration,
+          servingReady: true,
+          draining: false,
+        };
+      return new Response(JSON.stringify(readiness), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  const canary = await effects.runCandidateCanary({ candidate: { candidateDeploymentName: "c-dep" }, baseUrl: "http://127.0.0.1:8080" });
+  const observation = await effects.observeCandidate({ baseUrl: "http://127.0.0.1:8080", canary });
+  const admission = await effects.admitCandidate({ canary, observation });
+  await effects.activateCandidate({ baseUrl: "http://127.0.0.1:8080", admission });
+  await effects.runPublicSmoke({ canary });
+
+  assert.deepEqual(authHeaders, [
+    { url: "http://127.0.0.1:8080/internal/v1/journey/canary", authorization: `Bearer ${controlToken}` },
+    { url: "http://127.0.0.1:8080/internal/v1/journey/readiness/candidate", authorization: `Bearer ${readToken}` },
+    { url: "http://127.0.0.1:8080/internal/v1/journey/activation", authorization: `Bearer ${controlToken}` },
+    { url: "https://api.easysubway.kr/internal/v1/journey/readiness/active", authorization: `Bearer ${readToken}` },
+  ]);
 });
 

@@ -908,7 +908,7 @@ test("레포의 prometheus 서비스는 current 상대 경로·보존 flag·고�
   const compose = readFileSync(join(repoRoot, "infra", "docker-compose.yml"), "utf8");
   const service = compose.split(/\n  prometheus:\n/u)[1].split(/\n  [a-z-]+:\n/u)[0];
   for (const pattern of [
-    /image: prom\/prometheus:v3\.\d+\.\d+\n/u, /--storage\.tsdb\.retention\.time=30d/u, /--storage\.tsdb\.retention\.size=3GB/u,
+    /image: prom\/prometheus:v3\.\d+\.\d+@sha256:[a-f0-9]{64}\n/u, /--storage\.tsdb\.retention\.time=30d/u, /--storage\.tsdb\.retention\.size=3GB/u,
     /- \.\/prometheus\/prometheus\.yml:\/etc\/prometheus\/prometheus\.yml:ro/u, /- \.\/prometheus\/alerts\.yml:\/etc\/prometheus\/alerts\.yml:ro/u,
     /- prometheus-data:\/prometheus/u, /profiles:\n\s+- observability/u, /container_name: easysubway-prometheus\n/u,
   ]) assert.match(service, pattern);
@@ -955,7 +955,9 @@ test("실제 compose 해석: origin-certificate-probe는 current 상대 blackbox
     symlinkSync(join(box.sourceRoot, "infra"), current);
     const { stdout } = spawnSync("docker", ["compose", "-p", "easysubway", "--project-directory", current, "-f", join(current, "docker-compose.yml"), "--profile", "observability", "config", "--format", "json", "origin-certificate-probe"], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: process.env.HOME, EASYSUBWAY_BACKEND_ENV_FILE: "/dev/null", EASYSUBWAY_BACKEND_IMAGE: "ghcr.io/aquilaxk/easysubway-backend@sha256:0000000000000000000000000000000000000000000000000000000000000000" } });
     const service = JSON.parse(stdout).services["origin-certificate-probe"];
-    assert.deepEqual([service.container_name, service.image, service.command], [PROBE_CONTAINER, PROBE_IMAGE, PROBE_COMMAND]);
+    assert.equal(service.container_name, PROBE_CONTAINER);
+    assert.match(service.image, new RegExp(`^${PROBE_IMAGE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}@sha256:[a-f0-9]{64}$`));
+    assert.deepEqual(service.command, PROBE_COMMAND);
     assert.deepEqual(service.volumes.map((volume) => [volume.type, volume.source, volume.target, volume.read_only]), [["bind", join(current, "blackbox", "origin-certificate.yml"), "/etc/blackbox_exporter/origin-certificate.yml", true]]);
     const extraHosts = Array.isArray(service.extra_hosts) ? service.extra_hosts : Object.entries(service.extra_hosts).map(([host, address]) => `${host}=${address}`);
     assert.deepEqual(extraHosts, ["host.docker.internal=host-gateway"], "compose 버전에 따라 배열 또는 객체로 나온다");

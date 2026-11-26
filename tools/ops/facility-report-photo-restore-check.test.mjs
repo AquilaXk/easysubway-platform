@@ -184,3 +184,36 @@ test("a restore directory given through a symlink is resolved and checked", () =
   const result = runCheck(viaLink);
   assert.equal(result.status, 0, result.stderr);
 });
+
+test("a header-only manifest with zero photos passes cleanly", () => {
+  const restoreDir = path.join(sandbox(), "empty-restore");
+  mkdirSync(path.join(restoreDir, "objects"), { recursive: true });
+  writeManifest(restoreDir, []);
+  const result = runCheck(restoreDir);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /0 objects/);
+});
+
+test("empty sha256 or empty size_bytes in manifest is rejected fail closed", () => {
+  const restoreNoSha = restoreDirWithPhoto();
+  manifestWithRowOverrides(restoreNoSha, { sha256: "" });
+  const resSha = runCheck(restoreNoSha);
+  assert.notEqual(resSha.status, 0);
+  assert.match(resSha.stderr, /sha256 must be non-empty/);
+
+  const restoreNoSize = restoreDirWithPhoto();
+  manifestWithRowOverrides(restoreNoSize, { size_bytes: "" });
+  const resSize = runCheck(restoreNoSize);
+  assert.notEqual(resSize.status, 0);
+  assert.match(resSize.stderr, /size_bytes must be a non-empty integer/);
+});
+
+test("an object exceeding max object byte limit is rejected before full read", () => {
+  const restoreDir = restoreDirWithPhoto();
+  const result = spawnSync(process.execPath, [CHECK, restoreDir], {
+    encoding: "utf8",
+    env: { ...process.env, EASYSUBWAY_REPORTS_PHOTOS_MAX_OBJECT_BYTES: "4" },
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /exceeds max bytes/);
+});

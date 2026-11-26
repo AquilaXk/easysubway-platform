@@ -159,7 +159,7 @@ jobs:
             node tools/platform/inject-datapack-callback-secrets.mjs
           fi
           node tools/platform/inject-journey-runtime-settings.mjs
-          tools/deploy/prepare-deployment-env.sh \
+          EASYSUBWAY_DEPLOY_TARGET=k3s tools/deploy/prepare-deployment-env.sh \
             "${RUNNER_TEMP}/deployment.env" \
             tools/deploy/compose-server-env.allowlist \
             tools/deploy/backend-app-env.allowlist \

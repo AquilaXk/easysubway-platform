@@ -347,7 +347,7 @@ function makeFixture(overrides = {}) {
   };
 }
 
-function run(fixture) {
+function run(fixture, extraEnv = {}) {
   return spawnSync("bash", [
     script.pathname,
     fixture.sourceEnv,
@@ -358,8 +358,40 @@ function run(fixture) {
     cwd: root,
     encoding: "utf8",
     stdio: "pipe",
+    env: { ...process.env, ...extraEnv },
   });
 }
+
+test("EASYSUBWAY_DEPLOY_TARGET=k3s accepts strict private/loopback CIDRs and rejects wildcards or public ranges", () => {
+  const validFixture = makeFixture({
+    EASYSUBWAY_TRUSTED_PROXY_CIDRS: "172.16.0.0/12,10.42.0.0/16,10.0.1.25/32,127.0.0.1/32,192.168.10.0/24",
+  });
+  try {
+    const okResult = run(validFixture, { EASYSUBWAY_DEPLOY_TARGET: "k3s" });
+    assert.equal(okResult.status, 0, okResult.stderr);
+    const backendEnv = readFileSync(join(validFixture.outputDirectory, "backend.env"), "utf8");
+    assert.match(backendEnv, /EASYSUBWAY_TRUSTED_PROXY_CIDRS=172\.16\.0\.0\/12,10\.42\.0\.0\/16,10\.0\.1\.25\/32,127\.0\.0\.1\/32,192\.168\.10\.0\/24/);
+  } finally {
+    validFixture.cleanup();
+  }
+
+  for (const badCidrs of [
+    "",
+    "0.0.0.0/0",
+    "172.16.0.0/12,8.8.8.8/32",
+    "172.16.0.0/11",
+    "10.42.0.1/16",
+    "172.16.0.0/12,",
+  ]) {
+    const badFixture = makeFixture({ EASYSUBWAY_TRUSTED_PROXY_CIDRS: badCidrs });
+    try {
+      const badResult = run(badFixture, { EASYSUBWAY_DEPLOY_TARGET: "k3s" });
+      assert.notEqual(badResult.status, 0, `expected failure for ${badCidrs}`);
+    } finally {
+      badFixture.cleanup();
+    }
+  }
+});
 
 function count(value, token) {
   return value.split(token).length - 1;

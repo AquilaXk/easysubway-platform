@@ -204,3 +204,31 @@ test("docker-runtime-probe 최소 권한 및 Alloy 개인정보 마스킹이 적
   assert.match(lokiConfig, /\bmax_query_series:\s*\d+/);
   assert.match(lokiConfig, /\benable_api:\s*false\b/, "무인증 Loki ruler API는 비활성화되어야 한다");
 });
+
+test("compose and CI container image references pin immutable sha256 digests", () => {
+  const pinnedDigestPattern = /^[^\s]+@sha256:[a-f0-9]{64}$/;
+  for (const relativePath of ["infra/docker-compose.yml", "infra/docker-compose.local-deps.yml"]) {
+    const content = readFileSync(new URL(relativePath, root), "utf8");
+    const imageLines = [...content.matchAll(/^\s*image:\s*(\S+)\s*$/gm)].map((match) => match[1]);
+    assert.ok(imageLines.length > 0, `${relativePath} must define image entries`);
+    for (const imageRef of imageLines) {
+      if (imageRef.startsWith("${")) {
+        assert.match(imageRef, /\$\{EASYSUBWAY_BACKEND_IMAGE:\?set immutable backend image\}/);
+        continue;
+      }
+      assert.match(imageRef, pinnedDigestPattern, `${relativePath} image must pin @sha256 digest: ${imageRef}`);
+    }
+  }
+
+  const ciWorkflow = readFileSync(new URL(".github/workflows/ci.yml", root), "utf8");
+  const ciImages = [
+    ...ciWorkflow.matchAll(/\b(?:prom\/prometheus|prom\/blackbox-exporter|nginx|rhysd\/actionlint|ghcr\.io\/terraform-linters\/tflint|bridgecrew\/checkov)[:@][^\s\\"']+/g),
+  ].map((match) => match[0]);
+  assert.ok(ciImages.length >= 6);
+  for (const imageRef of ciImages) {
+    assert.match(imageRef, pinnedDigestPattern, `.github/workflows/ci.yml image must pin @sha256 digest: ${imageRef}`);
+  }
+
+  const smokeScript = readFileSync(new URL("tools/platform/nginx-rate-limit-smoke.sh", root), "utf8");
+  assert.match(smokeScript, /nginx:1\.27\.5-alpine@sha256:[a-f0-9]{64}/);
+});

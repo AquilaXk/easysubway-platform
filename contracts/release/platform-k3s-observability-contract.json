@@ -12,7 +12,8 @@
   "activeService": {
     "name": "journey-active",
     "namespace": "easysubway-journey",
-    "clusterIP": "10.43.11.187",
+    "serviceDns": "journey-active.easysubway-journey.svc.cluster.local",
+    "composeScrapeHost": "host.docker.internal",
     "port": 8080,
     "managementPort": 8081
   }

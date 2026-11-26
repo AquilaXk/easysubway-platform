@@ -465,7 +465,7 @@ test("terminal adapters are delegated exactly once with fixed instance URLs and 
   assert.equal(calls[6][1].trafficGeneration, 17);
 });
 
-test("Nginx render changes only three canonical proxy targets and rejects drift", () => {
+test("Nginx render changes only three canonical proxy targets and rejects drift", async () => {
   const source = Buffer.from([
     "location = /api/v2/routes/search {",
     "  proxy_pass http://127.0.0.1:8081;",
@@ -488,6 +488,18 @@ test("Nginx render changes only three canonical proxy targets and rejects drift"
   assert.deepEqual(renderFixedHostNginxConfig(standby, 8082, 8080), source);
   assert.throws(() => renderFixedHostNginxConfig(source, 8082, 8080));
   assert.throws(() => renderFixedHostNginxConfig(Buffer.from("proxy_pass http://127.0.0.1:8080;\n"), 8080, 8082));
+
+  const templateUrl = new URL("../../infra/nginx/host-easysubway.conf.template", import.meta.url);
+  const templateBytes = Buffer.from(
+    (await readFile(templateUrl, "utf8")).replaceAll("__BACKEND_PORT__", "8080"),
+    "utf8",
+  );
+  const standbyTemplate = renderFixedHostNginxConfig(templateBytes, 8080, 8082);
+  const standbyTemplateText = standbyTemplate.toString("utf8");
+  assert.match(standbyTemplateText, /upstream\s+easysubway_backend\s*\{[^}]*server\s+127\.0\.0\.1:8082;[^}]*keepalive\s+32;/s);
+  assert.equal(standbyTemplateText.match(/proxy_pass http:\/\/127\.0\.0\.1:8082;/g)?.length, 4);
+  assert.equal(standbyTemplateText.match(/127\.0\.0\.1:8080/g), null);
+  assert.deepEqual(renderFixedHostNginxConfig(standbyTemplate, 8082, 8080), templateBytes);
 });
 
 test("concrete host holds stable inputs and runs exact Nginx, SIGTERM and Compose operations", async () => {

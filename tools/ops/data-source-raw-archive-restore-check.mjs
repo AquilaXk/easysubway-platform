@@ -1,16 +1,20 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { parseCsv } from "./data-source-raw-archive-csv.mjs";
+import { readRegularNoFollow } from "./data-source-raw-archive-materialize.mjs";
 import { codepointCompare } from "../lib/codepoint-compare.mjs";
+
+const MAX_METADATA_BYTES = 16 * 1024 * 1024;
+const MAX_PAYLOAD_BYTES = 64 * 1024 * 1024;
 
 const archiveDir = resolveArchiveDirectory(process.env.EASYSUBWAY_DATA_SOURCE_RESTORE_DIR);
 
-const collectionRuns = parseCsv(readArchiveMetadata("collection-runs.csv"));
-const rawArchives = parseCsv(readArchiveMetadata("raw-archives.csv"));
-const manifest = JSON.parse(readArchiveMetadata("payload-manifest.json"));
+const collectionRuns = parseCsv(await readArchiveMetadata("collection-runs.csv"));
+const rawArchives = parseCsv(await readArchiveMetadata("raw-archives.csv"));
+const manifest = JSON.parse(await readArchiveMetadata("payload-manifest.json"));
 assert.equal(manifest.schemaVersion, 1);
 assert.ok(manifest.materialized.length > 0, "source archive must contain at least one materialized payload");
 
@@ -68,8 +72,16 @@ for (const record of manifest.materialized) {
   assert.equal(objectStatus.isFile(), true, `materialized payload must be a regular file: ${record.objectPath}`);
   const realObjectPath = realpathSync(objectPath);
   assert.ok(realObjectPath.startsWith(`${archiveDir}${path.sep}`), "materialized payload must stay inside archive");
-  assert.equal(statSync(realObjectPath).size, record.sizeBytes);
-  assert.equal(createHash("sha256").update(readFileSync(realObjectPath)).digest("hex"), record.sha256);
+  assert.ok(
+    Number.isInteger(record.sizeBytes) && record.sizeBytes >= 0 && record.sizeBytes <= MAX_PAYLOAD_BYTES,
+    `materialized payload sizeBytes exceeds limit (${MAX_PAYLOAD_BYTES}): ${record.archiveId}`,
+  );
+  const objectStats = statSync(realObjectPath);
+  assert.ok(objectStats.size <= MAX_PAYLOAD_BYTES, `materialized payload file exceeds limit (${MAX_PAYLOAD_BYTES}): ${record.objectPath}`);
+  assert.equal(objectStats.size, record.sizeBytes);
+  const objectBytes = await readRegularNoFollow(realObjectPath, MAX_PAYLOAD_BYTES, `materialized payload ${record.archiveId}`);
+  assert.equal(objectBytes.length, record.sizeBytes);
+  assert.equal(createHash("sha256").update(objectBytes).digest("hex"), record.sha256);
 }
 console.log(`data source archive restore rehearsal ok: ${manifest.materialized.length} payload(s)`);
 
@@ -78,14 +90,15 @@ function assertSafeRelativePath(value) {
   assert.equal(value.split(/[\\/]/).includes(".."), false, "objectPath must not contain traversal");
 }
 
-function readArchiveMetadata(fileName) {
+async function readArchiveMetadata(fileName) {
   const filePath = path.join(archiveDir, fileName);
   const status = lstatSync(filePath);
   assert.equal(status.isSymbolicLink(), false, `archive metadata must not be a symlink: ${fileName}`);
   assert.equal(status.isFile(), true, `archive metadata must be a regular file: ${fileName}`);
+  assert.ok(status.size <= MAX_METADATA_BYTES, `archive metadata exceeds max bytes (${MAX_METADATA_BYTES}): ${fileName}`);
   const realFilePath = realpathSync(filePath);
   assert.ok(realFilePath.startsWith(`${archiveDir}${path.sep}`), `archive metadata must stay inside archive: ${fileName}`);
-  return readFileSync(realFilePath, "utf8");
+  return (await readRegularNoFollow(realFilePath, MAX_METADATA_BYTES, `archive metadata ${fileName}`)).toString("utf8");
 }
 
 function resolveArchiveDirectory(value) {

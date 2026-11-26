@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -20,6 +21,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ARCHIVE_SCRIPT = fileURLToPath(new URL("./data-source-raw-archive.sh", import.meta.url));
 const MATERIALIZE_SCRIPT = fileURLToPath(new URL("./data-source-raw-archive-materialize.mjs", import.meta.url));
+const RESTORE_CHECK_SCRIPT = fileURLToPath(new URL("./data-source-raw-archive-restore-check.mjs", import.meta.url));
 const sandboxes = [];
 
 afterEach(() => {
@@ -330,4 +332,68 @@ test("data-source-raw-archive-materialize.mjs rejects oversized payloads, FIFOs,
   });
   assert.equal(fifoManifestRes.signal, null, "FIFO manifest output must not hang");
   assert.notEqual(fifoManifestRes.status, 0);
+});
+
+test("data-source-raw-archive.sh preserves multiline quoted CSV containing BEGIN/COMMIT/section markers and restores cleanly", async () => {
+  const sandbox = createSandbox();
+  const payloadPath = path.join(sandbox.payloadsDir, "sample.json");
+  const multilineFailure = "upstream timeout\nBEGIN\nCOMMIT\n__EASYSUBWAY_RAW_ARCHIVES__\nend";
+  writeFileSync(
+    sandbox.streamFixture,
+    [
+      "BEGIN",
+      "__EASYSUBWAY_COLLECTION_RUNS__",
+      "run_id,source,status,requested_by,started_at,completed_at,collected_count,failure_message,retryable,operator_action",
+      `run-1,kric,FAILED,scheduler,2026-11-14T00:00:00Z,2026-11-14T00:01:00Z,0,"${multilineFailure}",true,retry`,
+      "__EASYSUBWAY_RAW_ARCHIVES__",
+      "archive_id,run_id,source,source_url,storage_uri,payload_sha256,content_type,captured_at",
+      `arch-1,run-1,kric,https://example.test/data,${pathToFileURL(payloadPath).href},${sandbox.payloadSha},application/json,2026-11-14T00:00:30Z`,
+      "COMMIT",
+      "",
+    ].join("\n"),
+  );
+
+  const ok = runArchive(sandbox);
+  assert.equal(ok.status, 0, ok.stderr);
+  const match = ok.stdout.match(/data source archive written:\s*(.+)/);
+  assert.ok(match, `unexpected stdout: ${ok.stdout}`);
+  const archiveDir = match[1].trim();
+  assert.equal(readdirSync(sandbox.backupDir).some((name) => name.startsWith(".staging-")), false);
+
+  const { parseCsv } = await import("./data-source-raw-archive-csv.mjs");
+  const parsedRuns = parseCsv(readFileSync(path.join(archiveDir, "collection-runs.csv"), "utf8"));
+  assert.equal(parsedRuns.length, 2);
+  assert.equal(parsedRuns[1][7], multilineFailure);
+
+  const restoreCheck = spawnSync(process.execPath, [RESTORE_CHECK_SCRIPT], {
+    encoding: "utf8",
+    env: { ...process.env, EASYSUBWAY_DATA_SOURCE_RESTORE_DIR: archiveDir },
+  });
+  assert.equal(restoreCheck.status, 0, restoreCheck.stderr);
+});
+
+test("data-source-raw-archive rejects malformed CSV quotes, oversized restore metadata/payloads, and leaves zero staging dirs on failure", async () => {
+  const { parseCsv } = await import("./data-source-raw-archive-csv.mjs");
+  assert.throws(() => parseCsv('a,b\nfoo"bar,2'), /unexpected quote/);
+  assert.throws(() => parseCsv('a,b\n"foo"bar,2'), /unexpected character after closing quote/);
+  assert.deepEqual(parseCsv("a,b\r\n1,2\r"), [["a", "b"], ["1", "2"]]);
+
+  const sandbox = createSandbox();
+  writeFileSync(sandbox.streamFixture, "BEGIN\n__EASYSUBWAY_COLLECTION_RUNS__\nCOMMIT\n");
+  const failedArchive = runArchive(sandbox);
+  assert.notEqual(failedArchive.status, 0);
+  assert.deepEqual(readdirSync(sandbox.backupDir), []);
+
+  const oversizedArchiveDir = path.join(sandbox.root, "restore-oversized-meta");
+  mkdirSync(path.join(oversizedArchiveDir, "objects"), { recursive: true });
+  writeFileSync(path.join(oversizedArchiveDir, "collection-runs.csv"), "");
+  truncateSync(path.join(oversizedArchiveDir, "collection-runs.csv"), 16 * 1024 * 1024 + 1);
+  writeFileSync(path.join(oversizedArchiveDir, "raw-archives.csv"), "archive_id,run_id,payload_sha256\n");
+  writeFileSync(path.join(oversizedArchiveDir, "payload-manifest.json"), '{"schemaVersion":1,"materialized":[]}');
+  const oversizedMetaRes = spawnSync(process.execPath, [RESTORE_CHECK_SCRIPT], {
+    encoding: "utf8",
+    env: { ...process.env, EASYSUBWAY_DATA_SOURCE_RESTORE_DIR: oversizedArchiveDir },
+  });
+  assert.notEqual(oversizedMetaRes.status, 0);
+  assert.match(oversizedMetaRes.stderr, /exceeds max bytes/);
 });

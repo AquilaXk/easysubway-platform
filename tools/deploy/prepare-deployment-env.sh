@@ -321,9 +321,76 @@ case "${public_upload_url_normalized}" in
 	*localhost*|*127.*|*::1*|*object-storage*) printf 'public upload URL must not be internal\n' >&2; exit 1 ;;
 esac
 
+is_private_or_loopback_ipv4_cidr() {
+	local raw_cidr="$1"
+	local trimmed="${raw_cidr#"${raw_cidr%%[![:space:]]*}"}"
+	trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+	if [[ ! "${trimmed}" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})/([0-9]{1,2})$ ]]; then
+		return 1
+	fi
+	local o1_str="${BASH_REMATCH[1]}" o2_str="${BASH_REMATCH[2]}" o3_str="${BASH_REMATCH[3]}" o4_str="${BASH_REMATCH[4]}" prefix_str="${BASH_REMATCH[5]}"
+	local oct
+	for oct in "${o1_str}" "${o2_str}" "${o3_str}" "${o4_str}"; do
+		if [[ "${#oct}" -gt 1 && "${oct}" == 0* ]]; then
+			return 1
+		fi
+		if (( 10#${oct} < 0 || 10#${oct} > 255 )); then
+			return 1
+		fi
+	done
+	if [[ "${#prefix_str}" -gt 1 && "${prefix_str}" == 0* ]]; then
+		return 1
+	fi
+	local prefix=$((10#${prefix_str}))
+	if (( prefix < 8 || prefix > 32 )); then
+		return 1
+	fi
+	local o1=$((10#${o1_str})) o2=$((10#${o2_str})) o3=$((10#${o3_str})) o4=$((10#${o4_str}))
+	local ip_int=$(( (o1 << 24) | (o2 << 16) | (o3 << 8) | o4 ))
+	local host_mask=$(( (1 << (32 - prefix)) - 1 ))
+	if (( (ip_int & host_mask) != 0 )); then
+		return 1
+	fi
+	if (( o1 == 10 && prefix >= 8 )); then
+		return 0
+	fi
+	if (( o1 == 172 && o2 >= 16 && o2 <= 31 && prefix >= 12 )); then
+		return 0
+	fi
+	if (( o1 == 192 && o2 == 168 && prefix >= 16 )); then
+		return 0
+	fi
+	if (( o1 == 127 && prefix >= 8 )); then
+		return 0
+	fi
+	return 1
+}
+
+deploy_target="${EASYSUBWAY_DEPLOY_TARGET:-compose}"
 trusted_proxy_cidrs="$(value EASYSUBWAY_TRUSTED_PROXY_CIDRS)"
-if [[ "${trusted_proxy_cidrs}" != "172.16.0.0/12" ]]; then
-	printf 'trusted proxy CIDRs must equal the Docker ingress boundary\n' >&2
+if [[ "${deploy_target}" == "compose" ]]; then
+	if [[ "${trusted_proxy_cidrs}" != "172.16.0.0/12" ]]; then
+		printf 'trusted proxy CIDRs must equal the Docker ingress boundary\n' >&2
+		exit 1
+	fi
+elif [[ "${deploy_target}" == "k3s" ]]; then
+	if [[ -z "${trusted_proxy_cidrs}" ]]; then
+		printf 'trusted proxy CIDRs must be non-empty private/loopback IPv4 CIDRs for k3s\n' >&2
+		exit 1
+	fi
+	if [[ "${trusted_proxy_cidrs}" == *, ]]; then
+		printf 'trusted proxy CIDRs must not contain empty entries\n' >&2
+		exit 1
+	fi
+	IFS=',' read -r -a trusted_cidr_list <<< "${trusted_proxy_cidrs}"
+	for cidr_entry in "${trusted_cidr_list[@]}"; do
+		if ! is_private_or_loopback_ipv4_cidr "${cidr_entry}"; then
+			printf 'trusted proxy CIDR entry is invalid or non-private for k3s: %s\n' "${cidr_entry}" >&2
+			exit 1
+		fi
+	done
+else
+	printf 'unsupported EASYSUBWAY_DEPLOY_TARGET: %s\n' "${deploy_target}" >&2
 	exit 1
 fi
 

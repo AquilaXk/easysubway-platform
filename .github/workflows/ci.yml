@@ -59,7 +59,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
-          node-version: 24
+          node-version-file: .nvmrc
 
       - name: Check documentation fragment preflight sync
         env:
@@ -132,6 +132,7 @@ jobs:
           node --test tools/ci/origin-certificate-renew-workflow.test.mjs
           node --test tools/ci/production-deploy-actor-gates.test.mjs
           node --test tools/ci/guard-anti-cheat.test.mjs
+          node tools/ci/guard-anti-cheat.mjs
           node --test tools/ops/data-source-raw-archive.test.mjs
           node --test tools/ops/facility-report-photo-backup.test.mjs
           node --test tools/ops/postgres-backup.test.mjs
@@ -152,15 +153,15 @@ jobs:
 
       - name: Validate Prometheus alert rules
         run: |
-          docker run --rm --entrypoint promtool -v "${GITHUB_WORKSPACE}:/repo:ro" -w /repo prom/prometheus:v3.14.0 test rules infra/prometheus/*.test.yml
+          docker run --rm --entrypoint promtool -v "${GITHUB_WORKSPACE}:/repo:ro" -w /repo prom/prometheus:v3.14.0@sha256:5ce7540c3c00ef4ab0c9d2c995c6a5b9c421f44b4a115d97a2c7af3b1c21cbb0 test rules infra/prometheus/*.test.yml
 
       - name: Validate Blackbox exporter configuration
         run: |
-          docker run --rm -v "${GITHUB_WORKSPACE}/infra/blackbox:/config:ro" prom/blackbox-exporter:v0.29.1 --config.file=/config/origin-certificate.yml --config.check
+          docker run --rm -v "${GITHUB_WORKSPACE}/infra/blackbox:/config:ro" prom/blackbox-exporter:v0.29.1@sha256:ea1c7aa3ef3f307cd03e85f34abb604478ccb90b567fc690da0cd9776da76b13 --config.file=/config/origin-certificate.yml --config.check
 
       - name: Validate Nginx configuration
         run: |
-          docker run --rm -v "${GITHUB_WORKSPACE}/infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro" nginx:alpine nginx -t
+          docker run --rm -v "${GITHUB_WORKSPACE}/infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro" nginx:1.27.5-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10 nginx -t
 
       - name: Smoke test Nginx rate limiting
         run: |

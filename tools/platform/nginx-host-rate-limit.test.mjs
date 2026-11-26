@@ -48,6 +48,11 @@ test("host nginx 요청·연결 제한 및 real IP 설정 정적 검증", () => 
   );
   assert.match(
     headerArea,
+    /limit_req_zone\s+\$binary_remote_addr\s+zone=easysubway_login:10m\s+rate=10r\/m;/,
+    "easysubway_login zone 정의가 있어야 한다"
+  );
+  assert.match(
+    headerArea,
     /limit_req_zone\s+\$binary_remote_addr\s+zone=easysubway_api:10m\s+rate=20r\/s;/,
     "easysubway_api zone 정의가 있어야 한다"
   );
@@ -91,6 +96,29 @@ test("host nginx 요청·연결 제한 및 real IP 설정 정적 검증", () => 
     /limit_conn\s+easysubway_conn\s+25;/,
     "journey location에 limit_conn 설정이 있어야 한다"
   );
+
+  // = /internal/v1/journey/readiness/active & ^~ /internal/
+  const activeReadinessLoc = locations.get("= /internal/v1/journey/readiness/active");
+  assert.ok(activeReadinessLoc, "= /internal/v1/journey/readiness/active location이 있어야 한다");
+  assert.match(activeReadinessLoc, /if\s*\(\$request_method\s*!=\s*GET\)\s*\{\s*return\s+404;\s*\}/, "active readiness는 GET 외 메서드를 404로 차단해야 한다");
+  const internalExactLoc = locations.get("= /internal");
+  assert.ok(internalExactLoc && /return\s+404;/.test(internalExactLoc), "= /internal은 404로 차단해야 한다");
+  const internalPrefixLoc = locations.get("^~ /internal/");
+  assert.ok(internalPrefixLoc && /return\s+404;/.test(internalPrefixLoc), "^~ /internal/은 404로 차단해야 한다");
+
+  // = /admin/login & = /operator/login
+  for (const loginPath of ["= /admin/login", "= /operator/login"]) {
+    const loginLoc = locations.get(loginPath);
+    assert.ok(loginLoc, `${loginPath} location이 있어야 한다`);
+    assert.match(loginLoc, /limit_req\s+zone=easysubway_login\s+burst=5\s+nodelay;/, `${loginPath}에 로그인 rate limit이 있어야 한다`);
+    assert.match(loginLoc, /limit_conn\s+easysubway_conn\s+10;/, `${loginPath}에 limit_conn이 있어야 한다`);
+  }
+
+  // = /api/v3/station-timetables/search
+  const timetableSearchLoc = locations.get("= /api/v3/station-timetables/search");
+  assert.ok(timetableSearchLoc, "= /api/v3/station-timetables/search location이 있어야 한다");
+  assert.match(timetableSearchLoc, /limit_req\s+zone=easysubway_journey\s+burst=10\s+nodelay;/, "station-timetables/search에 5r/s 버킷이 있어야 한다");
+  assert.match(timetableSearchLoc, /limit_conn\s+easysubway_conn\s+25;/, "station-timetables/search에 limit_conn이 있어야 한다");
 
   // ^~ /api/v1/report-uploads
   const uploadLoc = locations.get("^~ /api/v1/report-uploads");
@@ -155,6 +183,20 @@ test("host nginx 요청·연결 제한 및 real IP 설정 정적 검증", () => 
   assert.equal(/limit_req/.test(livenessLoc), false, "liveness probe에는 limit_req가 없어야 한다");
   assert.equal(/limit_conn/.test(livenessLoc), false, "liveness probe에는 limit_conn이 없어야 한다");
 
+  // port 80 internal prometheus location: forwarding 헤더를 제거해 백엔드 internalNetworkOnly() 403을 방지해야 한다
+  const serverBlocksAll = extractServerBlocks(template);
+  const port80Locations = extractLocations(serverBlocksAll[0]);
+  const prometheusLoc = port80Locations.get("= /actuator/prometheus");
+  assert.ok(prometheusLoc, "port 80 = /actuator/prometheus location이 있어야 한다");
+  assert.equal(/easysubway-default-proxy\.conf/.test(prometheusLoc), false, "/actuator/prometheus는 X-Forwarded-For/X-Real-IP를 붙이는 default-proxy snippet을 include하면 안 된다");
+  for (const headerName of ["X-Real-IP", "X-Forwarded-For", "Forwarded", "CF-Connecting-IP"]) {
+    assert.match(
+      prometheusLoc,
+      new RegExp(`proxy_set_header\\s+${headerName}\\s+"";`),
+      `/actuator/prometheus는 ${headerName} 헤더를 빈 값으로 지워야 한다`,
+    );
+  }
+
   // @easysubway_rate_limited named location
   const rateLimitedLoc = locations.get("@easysubway_rate_limited");
   assert.ok(rateLimitedLoc, "@easysubway_rate_limited location이 있어야 한다");
@@ -180,7 +222,11 @@ test("host nginx 요청·연결 제한 및 real IP 설정 정적 검증", () => 
     "429 응답에도 Referrer-Policy 헤더가 유지되어야 한다",
   );
   assert.match(rateLimitedLoc, /default_type\s+application\/json;/, "application/json default_type이어야 한다");
-  assert.match(rateLimitedLoc, /return\s+429\s+'\{"code":"RATE_LIMITED"\}';/, "429 반환 본문이 있어야 한다");
+  assert.match(
+    rateLimitedLoc,
+    /return\s+429\s+"\{\\"contractVersion\\":\\"JOURNEY_ERROR_V1\\",\\"requestId\\":\\"00000000000000000000000000\\",\\"code\\":\\"ROUTE_RATE_LIMITED\\",\\"retryable\\":true,\\"occurredAt\\":\\"\$time_iso8601\\"\}";/,
+    "429 반환 본문이 JOURNEY_ERROR_V1 규격과 일치해야 한다",
+  );
 
   // 4. snippet 검증
   assert.equal(/set_real_ip_from/.test(defaultProxy), false, "host-default-proxy.conf에 set_real_ip_from이 없어야 한다");

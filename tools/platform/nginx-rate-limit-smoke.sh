@@ -50,7 +50,7 @@ docker run -d --name "${CONTAINER_NAME}" \
   -v "${TEMP_DIR}/conf.d:/etc/nginx/conf.d:ro" \
   -v "${TEMP_DIR}/certs/fullchain.pem:/etc/letsencrypt/live/easysubway-api.aquilaxk.site/fullchain.pem:ro" \
   -v "${TEMP_DIR}/certs/privkey.pem:/etc/letsencrypt/live/easysubway-api.aquilaxk.site/privkey.pem:ro" \
-  nginx:alpine >/dev/null
+  nginx:1.27.5-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10 >/dev/null
 
 # 설정 검증
 docker exec "${CONTAINER_NAME}" nginx -t
@@ -104,8 +104,11 @@ for _ in $(seq 1 40); do
           exit 1
         }
       done
-      grep -q '"code":"RATE_LIMITED"' "${resp_body}" || {
-        echo "Error: 429 response body did not match RATE_LIMITED" >&2
+      grep -q '"contractVersion":"JOURNEY_ERROR_V1"' "${resp_body}" && \
+      grep -q '"code":"ROUTE_RATE_LIMITED"' "${resp_body}" && \
+      grep -q '"requestId":"00000000000000000000000000"' "${resp_body}" && \
+      grep -q '"retryable":true' "${resp_body}" || {
+        echo "Error: 429 response body did not match JOURNEY_ERROR_V1 ROUTE_RATE_LIMITED" >&2
         cat "${resp_body}" >&2
         rm -f "${resp_headers}" "${resp_body}"
         exit 1
@@ -138,5 +141,22 @@ if [[ "${probe_429_count}" -ne 0 ]]; then
   echo "Error: Expected zero 429 responses for probe endpoint, got ${probe_429_count}" >&2
   exit 1
 fi
+
+# 3. 내부 제어 엔드포인트 공개 차단 및 active readiness GET 외 메서드 차단 검증
+for internal_check in \
+  "POST:/internal/v1/journey/activation" \
+  "POST:/internal/v1/journey/canary" \
+  "GET:/internal/v1/journey/readiness/candidate" \
+  "POST:/internal/v1/journey/readiness/active"; do
+  method="${internal_check%%:*}"
+  path_part="${internal_check#*:}"
+  status=$(curl -sk -o /dev/null -w '%{http_code}' \
+    -X "${method}" -H 'Host: easysubway-api.aquilaxk.site' \
+    "https://127.0.0.1:18443${path_part}" || true)
+  if [[ "${status}" != "404" ]]; then
+    echo "Error: Expected 404 for ${method} ${path_part}, got ${status}" >&2
+    exit 1
+  fi
+done
 
 echo "Nginx rate limit smoke test PASSED successfully."

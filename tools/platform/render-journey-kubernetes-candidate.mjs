@@ -164,7 +164,9 @@ function readObservabilityContract() {
     !ipv4Cidr(contract?.composeNetwork?.subnet) ||
     contract?.activeService?.name !== "journey-active" ||
     contract?.activeService?.namespace !== NAMESPACE ||
-    !isIPv4(contract?.activeService?.clusterIP ?? "") ||
+    contract?.activeService?.serviceDns !== "journey-active.easysubway-journey.svc.cluster.local" ||
+    typeof contract?.activeService?.composeScrapeHost !== "string" ||
+    !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(contract.activeService.composeScrapeHost) ||
     contract?.activeService?.port !== 8080 ||
     contract?.activeService?.managementPort !== 8081) {
     fail("E_K3S_RENDER_CONTRACT", "observability contract is invalid");
@@ -419,7 +421,6 @@ function activeServiceTemplate(token, observability) {
     metadata: { name: "journey-active", namespace: NAMESPACE, labels: { "app.kubernetes.io/part-of": "easysubway" } },
     spec: {
       type: "NodePort",
-      clusterIP: observability.activeService.clusterIP,
       externalTrafficPolicy: "Local",
       selector: labels(token),
       ports: [

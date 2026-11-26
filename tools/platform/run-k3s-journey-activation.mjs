@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createPublicKey, randomBytes } from "node:crypto";
 import { constants, realpathSync } from "node:fs";
 import {
   chmod,
@@ -12,6 +12,7 @@ import { isIP } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { inspectServerRouteBundlePublicationDescriptor } from "./acquire-server-route-bundle.mjs";
 import { runJourneyCandidateCanary } from "./run-journey-candidate-canary.mjs";
 import {
   absolutePath,
@@ -28,7 +29,20 @@ const REPOSITORY_ROOT = path.resolve(MODULE_DIRECTORY, "../..");
 const NAMESPACE = "easysubway-journey";
 const DEPLOYER = "system:serviceaccount:easysubway-journey:journey-deployer";
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
+const SHA256_HEX = /^[a-f0-9]{64}$/;
 const REVISION = /^[a-f0-9]{40}$/;
+const KEY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const MIN_RSA_MODULUS_BITS = 2048;
+const MAX_PUBLIC_KEY_PEM_LENGTH = 16 * 1024;
+const MAX_PUBLIC_KEY_BASE64_CHARS = 4096;
+const DESCRIPTOR_BINDING_FIELDS = Object.freeze([
+  "schemaVersion",
+  "artifactKind",
+  "descriptorSha256",
+  "producerGitSha",
+  "tupleSha256",
+  "serverRouteBundleDigest",
+]);
 const RESOURCE_VERSION = /^[1-9]\d*$/;
 const RUN_URL = /^https:\/\/github\.com\/AquilaXk\/easysubway-platform\/actions\/runs\/[1-9]\d*$/;
 const SAFE_PROJECT = /^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$/;
@@ -89,6 +103,12 @@ const OVERRIDE_KEYS = new Set([
   "EASYSUBWAY_JOURNEY_V3_READINESS_TRAFFIC_GENERATION",
   "EASYSUBWAY_JOURNEY_V3_READINESS_INSTANCE_ID",
   "EASYSUBWAY_JOURNEY_V3_READINESS_SERVICE_TOKEN",
+  "EASYSUBWAY_JOURNEY_V3_READINESS_CONTROL_TOKEN",
+  "EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_DESCRIPTOR_BASE64",
+  "EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_ACTIVATION_REQUEST_IDENTITY",
+  "EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_TRUSTED_RAW_DESCRIPTOR_BASE_URL",
+  "EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_KEY_ID",
+  "EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_PUBLIC_KEY_PEM",
 ]);
 const ERROR_MESSAGES = Object.freeze({
   K3S_USAGE: "K3s Journey activation request is invalid",
@@ -272,13 +292,16 @@ async function recordActivationFailure({ input, effects, failureNow, state, caus
 export function createK3sJourneyActivationEffects({
   request,
   commandRunner = runCommand,
-  serviceToken = process.env.EASYSUBWAY_JOURNEY_READINESS_SERVICE_TOKEN,
-  fetchImpl = fetch,
   env = process.env,
+  serviceToken = env?.EASYSUBWAY_JOURNEY_READINESS_SERVICE_TOKEN ?? process.env.EASYSUBWAY_JOURNEY_READINESS_SERVICE_TOKEN,
+  controlToken = env?.EASYSUBWAY_JOURNEY_READINESS_CONTROL_TOKEN ?? process.env.EASYSUBWAY_JOURNEY_READINESS_CONTROL_TOKEN,
+  fetchImpl = fetch,
 } = {}) {
   validateRequest(request);
+  const resolvedControlToken = controlToken ?? randomBytes(32).toString("hex");
   if (typeof commandRunner !== "function" || typeof fetchImpl !== "function" ||
-    !validServiceToken(serviceToken)) {
+    !validServiceToken(serviceToken) || !validServiceToken(resolvedControlToken) ||
+    resolvedControlToken === serviceToken) {
     throw typed("K3S_USAGE", undefined, 2);
   }
   let rendered;
@@ -390,9 +413,9 @@ export function createK3sJourneyActivationEffects({
       ])).stdout);
       if (activeServiceBytes.toString("utf8").trim() !== "") {
         const observedClusterIp = parseJson(activeServiceBytes)?.spec?.clusterIP;
-        if (observedClusterIp !== observability.activeService.clusterIP) {
-          throw new Error("active Service ClusterIP does not match the observability contract: " +
-            `expected ${observability.activeService.clusterIP}, observed ${String(observedClusterIp)}`);
+        if (typeof observedClusterIp !== "string" || observedClusterIp === "" ||
+          observedClusterIp.toLowerCase() === "none" || isIP(observedClusterIp) !== 4) {
+          throw new Error(`active Service ClusterIP is invalid: ${String(observedClusterIp)}`);
         }
       }
       return {
@@ -454,40 +477,123 @@ export function createK3sJourneyActivationEffects({
         candidateEnv.EASYSUBWAY_REPORT_OBJECT_STORAGE_INTERNAL_ENDPOINT =
           `${osEndpoint.scheme.toLowerCase()}://${osEndpoint.host}:${osEndpoint.port}`;
       }
-      if (!candidateEnv.EASYSUBWAY_ADMIN_REMEMBER_ME_KEY || candidateEnv.EASYSUBWAY_ADMIN_REMEMBER_ME_KEY.length < 32) {
-        if (candidateEnv.EASYSUBWAY_ADMIN_PASSWORD || candidateEnv.EASYSUBWAY_DATASOURCE_URL) {
-          candidateEnv.EASYSUBWAY_ADMIN_REMEMBER_ME_KEY = createHash("sha256")
-            .update(`${request.releaseTuple?.tupleSha256 ?? "easysubway"}:remember-me`)
-            .digest("hex");
+      if (typeof candidateEnv.EASYSUBWAY_TRUSTED_PROXY_CIDRS === "string" &&
+        candidateEnv.EASYSUBWAY_TRUSTED_PROXY_CIDRS.trim().length > 0) {
+        const existingCidrs = candidateEnv.EASYSUBWAY_TRUSTED_PROXY_CIDRS
+          .split(",")
+          .map((item) => item.trim())
+          .filter((item) => item.length > 0);
+        const k3sCidrs = ["10.42.0.0/16", "127.0.0.1/32"];
+        if (typeof renderInput?.nodeInternalIp === "string" && isIP(renderInput.nodeInternalIp) === 4) {
+          k3sCidrs.splice(1, 0, `${renderInput.nodeInternalIp}/32`);
         }
+        candidateEnv.EASYSUBWAY_TRUSTED_PROXY_CIDRS = [...new Set([...existingCidrs, ...k3sCidrs])].join(",");
+      }
+      if (candidateEnv.EASYSUBWAY_ADMIN_PASSWORD || candidateEnv.EASYSUBWAY_DATASOURCE_URL) {
+        const rememberMeKey = typeof candidateEnv.EASYSUBWAY_ADMIN_REMEMBER_ME_KEY === "string"
+          ? candidateEnv.EASYSUBWAY_ADMIN_REMEMBER_ME_KEY.trim()
+          : "";
+        if (rememberMeKey.length < 32) {
+          throw new Error("EASYSUBWAY_ADMIN_REMEMBER_ME_KEY must be at least 32 non-whitespace characters");
+        }
+        candidateEnv.EASYSUBWAY_ADMIN_REMEMBER_ME_KEY = rememberMeKey;
       }
       const descriptorPath = path.join(
         path.dirname(request.tuplePath),
         "server-route-bundle-publication-descriptor.json",
       );
+      const descriptorBindingPath = request.descriptorBindingPath ?? path.join(
+        path.dirname(request.tuplePath),
+        "descriptor-binding.json",
+      );
+      let descriptorBytes = null;
       try {
-        const descriptorBytes = await readStableRegularFile(descriptorPath);
-        const descriptorJson = JSON.parse(descriptorBytes.toString("utf8"));
-        if (descriptorJson?.publicationReceipt?.locator?.publicBaseUrl) {
-          candidateEnv.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_DESCRIPTOR_BASE64 =
-            descriptorBytes.toString("base64");
-          candidateEnv.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_ACTIVATION_REQUEST_IDENTITY =
-            request.releaseTuple.tupleSha256;
-          candidateEnv.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_TRUSTED_RAW_DESCRIPTOR_BASE_URL =
-            descriptorJson.publicationReceipt.locator.publicBaseUrl;
-          candidateEnv.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_KEY_ID =
-            descriptorJson.manifest?.keyId ?? "production-v1";
-          const signingKey = candidateEnv.EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM;
-          if (signingKey) {
-            const pem = normalizePem(signingKey);
-            candidateEnv.EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM = pem;
-            candidateEnv.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_PUBLIC_KEY_PEM = pem;
+        descriptorBytes = await readStableRegularFile(descriptorPath);
+      } catch (error) {
+        if (error?.code !== "ENOENT") {
+          throw error;
+        }
+      }
+      let descriptorBindingBytes = null;
+      try {
+        descriptorBindingBytes = await readStableRegularFile(descriptorBindingPath);
+      } catch (error) {
+        if (error?.code !== "ENOENT") {
+          throw error;
+        }
+      }
+      if (descriptorBytes === null) {
+        if (descriptorBindingBytes !== null) {
+          throw new Error("descriptor-binding.json is present without publication descriptor");
+        }
+      } else {
+        if (descriptorBindingBytes === null) {
+          throw new Error("descriptor-binding.json is required when startup bundle descriptor is present");
+        }
+        const inspectedDescriptor = inspectServerRouteBundlePublicationDescriptor(descriptorBytes);
+        validateDescriptorBindingBytes(descriptorBindingBytes, inspectedDescriptor, request.releaseTuple);
+        const descriptorJson = parseJson(descriptorBytes);
+        const rawDescriptorPublicBaseUrl = descriptorJson?.publicationReceipt?.locator?.publicBaseUrl;
+        const descriptorPublicBaseUrl = typeof rawDescriptorPublicBaseUrl === "string"
+          ? rawDescriptorPublicBaseUrl.trim().replace(/\/+$/, "")
+          : "";
+        const descriptorKeyId = descriptorJson?.manifest?.keyId;
+        if (!validDescriptorBaseUrl(descriptorPublicBaseUrl)) {
+          throw new Error("route bundle publication descriptor locator.publicBaseUrl is invalid");
+        }
+        if (typeof descriptorKeyId !== "string" || !KEY_ID_PATTERN.test(descriptorKeyId)) {
+          throw new Error("route bundle publication descriptor manifest.keyId is invalid");
+        }
+        const rawConfiguredBaseUrl =
+          backendEnvironment.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_TRUSTED_RAW_DESCRIPTOR_BASE_URL;
+        if (typeof rawConfiguredBaseUrl === "string" && rawConfiguredBaseUrl.length > 0) {
+          const configuredBaseUrl = rawConfiguredBaseUrl.trim().replace(/\/+$/, "");
+          if (!validDescriptorBaseUrl(configuredBaseUrl) || configuredBaseUrl !== descriptorPublicBaseUrl) {
+            throw new Error(
+              "route bundle publication descriptor locator.publicBaseUrl does not match configured EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_TRUSTED_RAW_DESCRIPTOR_BASE_URL",
+            );
           }
         }
-      } catch {
-        // Optional startup route bundle descriptor injection
+        const rawConfiguredKeyId =
+          backendEnvironment.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_KEY_ID;
+        if (typeof rawConfiguredKeyId === "string" && rawConfiguredKeyId.length > 0) {
+          const configuredKeyId = rawConfiguredKeyId.trim();
+          if (!KEY_ID_PATTERN.test(configuredKeyId) || configuredKeyId !== descriptorKeyId) {
+            throw new Error(
+              "route bundle publication descriptor manifest.keyId does not match configured EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_KEY_ID",
+            );
+          }
+        }
+        const rawStartupPublicKeyPem =
+          backendEnvironment.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_PUBLIC_KEY_PEM;
+        const rawDatapackPublicKeyPem = candidateEnv.EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM;
+        let startupPublicKeyPem;
+        if (typeof rawStartupPublicKeyPem === "string" && rawStartupPublicKeyPem.length > 0) {
+          startupPublicKeyPem = validateRsaPublicKeyPem(rawStartupPublicKeyPem);
+          if (typeof rawDatapackPublicKeyPem === "string" && rawDatapackPublicKeyPem.length > 0) {
+            candidateEnv.EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM = normalizePem(rawDatapackPublicKeyPem);
+          }
+        } else if (typeof rawDatapackPublicKeyPem === "string" && rawDatapackPublicKeyPem.length > 0) {
+          startupPublicKeyPem = validateRsaPublicKeyPem(rawDatapackPublicKeyPem);
+          candidateEnv.EASYSUBWAY_DATAPACK_SIGNING_PUBLIC_KEY_PEM = startupPublicKeyPem;
+        } else {
+          throw new Error(
+            "route bundle startup public key PEM must be configured when startup bundle descriptor is present",
+          );
+        }
+        candidateEnv.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_DESCRIPTOR_BASE64 =
+          descriptorBytes.toString("base64");
+        candidateEnv.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_ACTIVATION_REQUEST_IDENTITY =
+          request.releaseTuple.tupleSha256;
+        candidateEnv.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_TRUSTED_RAW_DESCRIPTOR_BASE_URL =
+          descriptorPublicBaseUrl;
+        candidateEnv.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_KEY_ID =
+          descriptorKeyId;
+        candidateEnv.EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_PUBLIC_KEY_PEM =
+          startupPublicKeyPem;
       }
       candidateEnv.EASYSUBWAY_JOURNEY_V3_READINESS_SERVICE_TOKEN = serviceToken;
+      candidateEnv.EASYSUBWAY_JOURNEY_V3_READINESS_CONTROL_TOKEN = resolvedControlToken;
 
       const secret = {
         apiVersion: "v1",
@@ -586,7 +692,7 @@ export function createK3sJourneyActivationEffects({
           baseUrl,
           candidateGeneration: request.candidateGeneration,
           ...request.canary,
-          serviceToken,
+          serviceToken: resolvedControlToken,
           fetchImpl,
         });
       } catch (canaryError) {
@@ -641,7 +747,7 @@ export function createK3sJourneyActivationEffects({
       try {
         const body = await requestJson(
           new URL("/internal/v1/journey/activation", `${baseUrl}/`),
-          { method: "POST", body: command, serviceToken, fetchImpl },
+          { method: "POST", body: command, serviceToken: resolvedControlToken, fetchImpl },
         );
         validateReadiness(body, request, true);
         return {
@@ -1037,7 +1143,7 @@ function renderMatchesObservability(value, observability, nodeInternalIp) {
   const ingress = policy?.spec?.ingress;
   const activePorts = value?.activationPlan?.activeServiceTemplate?.spec?.ports;
   const managementPort = observability?.activeService?.managementPort;
-  if (value?.activationPlan?.activeServiceTemplate?.spec?.clusterIP !== observability?.activeService?.clusterIP ||
+  if (value?.activationPlan?.activeServiceTemplate?.spec?.clusterIP !== undefined ||
     managementPort !== 8081 ||
     !Array.isArray(activePorts) ||
     !activePorts.some((port) =>
@@ -1308,12 +1414,95 @@ export function normalizePem(value) {
   if (typeof value !== "string") return value;
   let pem = value.trim();
   if (
-    (pem.startsWith('"') && pem.endsWith('"')) ||
-    (pem.startsWith("'") && pem.endsWith("'"))
+    pem.length >= 2 && (
+      (pem.startsWith('"') && pem.endsWith('"')) ||
+      (pem.startsWith("'") && pem.endsWith("'"))
+    )
   ) {
     pem = pem.slice(1, -1).trim();
   }
   return pem.replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/\r\n/g, "\n").trim();
+}
+
+function validDescriptorBaseUrl(value) {
+  if (typeof value !== "string" || value.length === 0) return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" &&
+      url.username === "" && url.password === "" &&
+      url.search === "" && url.hash === "" &&
+      url.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function validateDescriptorBindingBytes(bytes, inspectedDescriptor, releaseTuple) {
+  const binding = parseJson(bytes);
+  if (
+    !exactObject(binding, DESCRIPTOR_BINDING_FIELDS) ||
+    !DESCRIPTOR_BINDING_FIELDS.every((field, index) => Object.keys(binding)[index] === field) ||
+    binding.schemaVersion !== "PLATFORM_SERVER_ROUTE_BUNDLE_DESCRIPTOR_BINDING_V1" ||
+    binding.artifactKind !== "platform-server-route-bundle-descriptor-binding" ||
+    !SHA256_HEX.test(binding.descriptorSha256 ?? "") ||
+    !REVISION.test(binding.producerGitSha ?? "") ||
+    !bytes.equals(Buffer.from(`${JSON.stringify(binding)}\n`, "utf8")) ||
+    binding.descriptorSha256 !== inspectedDescriptor.descriptorSha256 ||
+    binding.producerGitSha !== inspectedDescriptor.producerGitSha ||
+    binding.tupleSha256 !== releaseTuple.tupleSha256 ||
+    binding.serverRouteBundleDigest !== inspectedDescriptor.serverRouteBundleDigest ||
+    inspectedDescriptor.serverRouteBundleDigest !== releaseTuple.serverRouteBundleDigest
+  ) {
+    throw new Error("route bundle descriptor binding mismatch");
+  }
+  return binding;
+}
+
+function validateRsaPublicKeyPem(rawValue) {
+  const pem = normalizePem(rawValue);
+  const header = "-----BEGIN PUBLIC KEY-----";
+  const footer = "-----END PUBLIC KEY-----";
+  if (
+    typeof pem !== "string" ||
+    pem.length === 0 ||
+    pem.length > MAX_PUBLIC_KEY_PEM_LENGTH ||
+    pem.includes("\r") ||
+    pem.includes("\0") ||
+    !pem.startsWith(`${header}\n`) ||
+    !pem.endsWith(`\n${footer}`) ||
+    pem.indexOf(header, header.length) !== -1 ||
+    pem.indexOf(footer) !== pem.length - footer.length
+  ) {
+    throw new Error("route bundle startup public key must be a single valid SPKI PEM");
+  }
+  const body = pem.slice(header.length + 1, pem.length - footer.length - 1);
+  const compact = body.replaceAll("\n", "");
+  if (
+    compact.length === 0 ||
+    compact.length > MAX_PUBLIC_KEY_BASE64_CHARS ||
+    (compact.length & 3) !== 0 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(compact) ||
+    body.startsWith("\n") ||
+    body.endsWith("\n") ||
+    body.includes("\n\n")
+  ) {
+    throw new Error("route bundle startup public key PEM body is invalid");
+  }
+  let keyObject;
+  try {
+    keyObject = createPublicKey({ key: pem, format: "pem", type: "spki" });
+  } catch (error) {
+    throw new Error("route bundle startup public key PEM is invalid", { cause: error });
+  }
+  const modulusLength = keyObject.asymmetricKeyDetails?.modulusLength;
+  if (
+    keyObject.asymmetricKeyType !== "rsa" ||
+    !Number.isInteger(modulusLength) ||
+    modulusLength < MIN_RSA_MODULUS_BITS
+  ) {
+    throw new Error("route bundle startup public key must be RSA with at least 2048 bits");
+  }
+  return pem;
 }
 
 export function parseEnvironment(bytes) {
@@ -1594,19 +1783,29 @@ export function renderK3sNginxConfig(current, options = {}) {
   const k3sTarget = "proxy_pass http://127.0.0.1:32080;";
   const k3sManagementTarget = `proxy_pass http://${managementTarget};`;
   const healthLocationPattern = /(location\s*=\s*\/actuator\/health\/(?:readiness|liveness)\s*\{[^}]*?)proxy_pass http:\/\/([A-Za-z0-9.-]+:[0-9]{1,5});([^}]*\})/g;
+  const prometheusLocationPattern = /(location\s*=\s*\/actuator\/prometheus\s*\{[^}]*?)proxy_pass http:\/\/([A-Za-z0-9.-]+:[0-9]{1,5});([^}]*\})/g;
   let healthMatchCount = 0;
-  const withManagementProbes = source.replace(healthLocationPattern, (_match, prefix, existingTarget, suffix) => {
-    const allowedExisting =
-      existingTarget === "127.0.0.1:8080" ||
-      existingTarget === "127.0.0.1:32080" ||
-      (existingTarget.endsWith(`:${managementPort}`) && validateK3sManagementTarget(existingTarget) !== "");
-    if (!allowedExisting) {
-      throw new Error("installed Nginx backend target does not match the cutover contract");
-    }
+  let prometheusMatchCount = 0;
+  const rewriteManagementLocation = (pattern, incrementCount) => (inputText) =>
+    inputText.replace(pattern, (_match, prefix, existingTarget, suffix) => {
+      const allowedExisting =
+        existingTarget === "127.0.0.1:8080" ||
+        existingTarget === "127.0.0.1:32080" ||
+        (existingTarget.endsWith(`:${managementPort}`) && validateK3sManagementTarget(existingTarget) !== "");
+      if (!allowedExisting) {
+        throw new Error("installed Nginx backend target does not match the cutover contract");
+      }
+      incrementCount();
+      return `${prefix}${k3sManagementTarget}${suffix}`;
+    });
+  const withHealthProbes = rewriteManagementLocation(healthLocationPattern, () => {
     healthMatchCount += 1;
-    return `${prefix}${k3sManagementTarget}${suffix}`;
-  });
-  if (healthMatchCount !== 2) {
+  })(source);
+  const withManagementProbes = rewriteManagementLocation(prometheusLocationPattern, () => {
+    prometheusMatchCount += 1;
+  })(withHealthProbes);
+  if (!((healthMatchCount === 2 && prometheusMatchCount === 0) ||
+    (healthMatchCount === 3 && prometheusMatchCount === 1))) {
     throw new Error("installed Nginx backend target does not match the cutover contract");
   }
   const composeTargetCount = withManagementProbes.split(composeTarget).length - 1;
@@ -1615,7 +1814,7 @@ export function renderK3sNginxConfig(current, options = {}) {
   const upstreamPattern = /(upstream\s+easysubway_backend\s*\{[^}]*\bserver\s+127\.0\.0\.1:)(8080|32080)(;[^}]*\})/g;
   const upstreamMatches = [...withManagementProbes.matchAll(upstreamPattern)];
   let rendered = withManagementProbes;
-  if (upstreamMatches.length === 1 && upstreamBackendProxyCount === 4 &&
+  if (upstreamMatches.length === 1 && (upstreamBackendProxyCount === 8 || upstreamBackendProxyCount === 4) &&
     composeTargetCount === 0 && k3sTargetCount === 0) {
     rendered = upstreamMatches[0][2] === "8080"
       ? withManagementProbes.replace(upstreamPattern, (_match, prefix, _port, suffix) => `${prefix}32080${suffix}`)

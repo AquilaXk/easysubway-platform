@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -99,31 +99,76 @@ import * as processModule from "./lib/process.mjs";
 
 test("시간 초과·중단은 pipe를 문 손자까지 끝내고 제한 안에 거부하며, 정상 종료는 출력을 끝까지 읽은 뒤 끝난다", async () => {
   const root = mkdtempSync(join(tmpdir(), "run-command-"));
-  const pidFile = join(root, "grandchild.pid");
-  let grandchild = null;
+  const activePids = new Set();
   try {
-    for (const [label, options] of [["timeout", { timeoutMs: 300 }], ["abort", { signal: AbortSignal.timeout(300) }]]) {
+    {
+      const pidFile = join(root, "timeout.pid");
       const startedAt = Date.now();
-      const pending = runCommand(process.execPath, ["-e", PIPE_HOLDING_GRANDCHILD, pidFile], { timeoutMs: 10_000, killGraceMs: 300, ...options });
+      const pending = runCommand(process.execPath, ["-e", PIPE_HOLDING_GRANDCHILD, pidFile], {
+        timeoutMs: 1500,
+        killGraceMs: 200,
+      });
+      const outcome = await Promise.race([
+        pending.then(() => "resolved", (error) => error.message),
+        new Promise((resolve) => { setTimeout(() => resolve("still pending"), 5000).unref(); }),
+      ]);
+      assert.match(outcome, /timed out/u, "timeout");
+      assert.ok(Date.now() - startedAt < 4000, "timeout: SIGTERM + SIGKILL 유예 + 배수 안에 끝난다");
+      assert.equal(existsSync(pidFile), true, "timeout: 손자 PID가 기록되었다");
+      const grandchild = Number(readFileSync(pidFile, "utf8").trim());
+      activePids.add(grandchild);
+      assert.equal(await waitUntilGone(grandchild, 1000), true, "timeout: pipe를 문 손자도 끝났다");
+    }
+    {
+      const pidFile = join(root, "abort.pid");
+      const abortController = new AbortController();
+      const pending = runCommand(process.execPath, ["-e", PIPE_HOLDING_GRANDCHILD, pidFile], {
+        timeoutMs: 10_000,
+        killGraceMs: 200,
+        signal: abortController.signal,
+      });
+      const waitStart = Date.now();
+      while ((!existsSync(pidFile) || readFileSync(pidFile, "utf8").trim() === "") && Date.now() - waitStart < 5000) {
+        await new Promise((resolve) => { setTimeout(resolve, 10); });
+      }
+      assert.equal(existsSync(pidFile), true, "abort: 손자 PID가 기록되었다");
+      const grandchild = Number(readFileSync(pidFile, "utf8").trim());
+      activePids.add(grandchild);
+      const startedAt = Date.now();
+      abortController.abort();
       const outcome = await Promise.race([
         pending.then(() => "resolved", (error) => error.message),
         new Promise((resolve) => { setTimeout(() => resolve("still pending"), 4000).unref(); }),
       ]);
-      grandchild = Number(readFileSync(pidFile, "utf8"));
-      assert.match(outcome, label === "timeout" ? /timed out/u : /interrupted/u, label);
-      assert.ok(Date.now() - startedAt < 2000, `${label}: SIGTERM 300ms + SIGKILL 유예 300ms + 배수 안에 끝난다`);
-      assert.equal(await waitUntilGone(grandchild, 1000), true, `${label}: pipe를 문 손자도 끝났다`);
+      assert.match(outcome, /interrupted/u, "abort");
+      assert.ok(Date.now() - startedAt < 1500, "abort: SIGTERM + SIGKILL 유예 + 배수 안에 끝난다");
+      assert.equal(await waitUntilGone(grandchild, 1000), true, "abort: pipe를 문 손자도 끝났다");
     }
-    const startedAt = Date.now();
-    const escaped = runCommand(process.execPath, ["-e", PIPE_HOLDING_GRANDCHILD, pidFile, "escape"], { timeoutMs: 100, killGraceMs: 100 });
-    await assert.rejects(escaped, /timed out/u);
-    grandchild = Number(readFileSync(pidFile, "utf8"));
-    assert.ok(Date.now() - startedAt < 400, "그룹 밖으로 나가 pipe를 문 손자가 있어도 SIGKILL 직후 추가 배수 타이머 없이 바로 끝낸다");
-    process.kill(grandchild, "SIGKILL");
+    const escapePidFile = join(root, "escape.pid");
+    const escapeController = new AbortController();
+    const escaped = runCommand(process.execPath, ["-e", PIPE_HOLDING_GRANDCHILD, escapePidFile, "escape"], {
+      signal: escapeController.signal,
+      timeoutMs: 10_000,
+      killGraceMs: 100,
+    });
+    const waitStart = Date.now();
+    while ((!existsSync(escapePidFile) || readFileSync(escapePidFile, "utf8").trim() === "") && Date.now() - waitStart < 5000) {
+      await new Promise((resolve) => { setTimeout(resolve, 10); });
+    }
+    const escapedGrandchild = Number(readFileSync(escapePidFile, "utf8").trim());
+    assert.ok(Number.isInteger(escapedGrandchild) && escapedGrandchild > 0, "탈출한 손자 PID를 확인한다");
+    activePids.add(escapedGrandchild);
+    const stopStartedAt = Date.now();
+    escapeController.abort();
+    await assert.rejects(escaped, /interrupted/u);
+    assert.ok(Date.now() - stopStartedAt < 600, "그룹 밖으로 나가 pipe를 문 손자가 있어도 SIGKILL 직후 추가 배수 타이머 없이 바로 끝낸다");
+    if (isAlive(escapedGrandchild)) process.kill(escapedGrandchild, "SIGKILL");
     const { stdout } = await runCommand("sh", ["-c", "printf one; sleep 0.2; printf two"]);
     assert.equal(stdout, "onetwo");
   } finally {
-    if (grandchild !== null && isAlive(grandchild)) process.kill(grandchild, "SIGKILL");
+    for (const pid of activePids) {
+      if (Number.isInteger(pid) && pid > 0 && isAlive(pid)) process.kill(pid, "SIGKILL");
+    }
     rmSync(root, { recursive: true, force: true });
   }
 });

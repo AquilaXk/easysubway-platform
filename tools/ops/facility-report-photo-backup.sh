@@ -47,18 +47,36 @@ timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 
 BACKUP_DIR="$(easysubway_prepare_safe_dir "${BACKUP_DIR}" "backup directory")"
 
-run_dir="$(mktemp -d "${BACKUP_DIR}/easysubway-report-photos-${timestamp}.XXXXXX")"
-objects_dir="${run_dir}/objects"
-manifest_file="${run_dir}/manifest.tsv"
-rows_file="${run_dir}/photos.tsv"
+staging_dir="$(mktemp -d "${BACKUP_DIR}/.staging-easysubway-report-photos-${timestamp}.XXXXXX")"
+objects_dir="${staging_dir}/objects"
+manifest_file="${staging_dir}/manifest.tsv"
+rows_file="${staging_dir}/photos.tsv"
+committed=0
 
 cleanup() {
 	rm -f "${rows_file}"
-	if [[ -d "${objects_dir}" ]]; then
+	if [[ "${committed}" -eq 0 && -d "${staging_dir}" ]]; then
+		rm -rf "${staging_dir}"
+	elif [[ -d "${objects_dir}" ]]; then
 		find "${objects_dir}" -type f -name "*.tmp.$$" -delete 2>/dev/null || true
 	fi
 }
 trap cleanup EXIT
+
+file_sha256() {
+	local file_path="$1"
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "${file_path}" | awk '{print $1}'
+	elif command -v shasum >/dev/null 2>&1; then
+		shasum -a 256 "${file_path}" | awk '{print $1}'
+	else
+		openssl dgst -sha256 -r "${file_path}" | awk '{print $1}'
+	fi
+}
+
+generate_suffix() {
+	LC_ALL=C od -An -tx1 -N4 /dev/urandom | tr -d ' \n'
+}
 
 decode_manifest_field() {
 	local encoded="$1"
@@ -108,23 +126,29 @@ copy_object() {
 	if [[ -n "${PHOTO_BUCKET}" ]]; then
 		local temp_target="${target_path}.tmp.$$"
 		rm -f "${temp_target}"
-		if ! docker compose "${compose_args[@]}" exec -T object-storage sh -lc \
+		set +e
+		docker compose "${compose_args[@]}" exec -T object-storage sh -lc \
 			'mc_cfg="$(mktemp -d)" && trap '\''rm -rf "${mc_cfg}"'\'' EXIT && mc --config-dir "${mc_cfg}" alias set local http://127.0.0.1:9000 "${MINIO_ROOT_USER}" "${MINIO_ROOT_PASSWORD}" >/dev/null && mc --config-dir "${mc_cfg}" cat "local/$1/$2"' \
-			sh "${PHOTO_BUCKET}" "${object_key}" </dev/null > "${temp_target}"; then
-			rm -f "${temp_target}"
-			printf 'failed to fetch facility report photo object from bucket %s: %s\n' "${PHOTO_BUCKET}" "${object_key}" >&2
-			return 1
-		fi
+			sh "${PHOTO_BUCKET}" "${object_key}" </dev/null | head -c "$((MAX_OBJECT_BYTES + 1))" > "${temp_target}"
+		local -a pipe_statuses=("${PIPESTATUS[@]}")
+		local docker_status="${pipe_statuses[0]:-1}"
+		local head_status="${pipe_statuses[1]:-1}"
+		set -e
 		if [[ -L "${temp_target}" || ! -f "${temp_target}" ]]; then
 			rm -f "${temp_target}"
 			printf 'downloaded facility report photo is not a regular file: %s\n' "${object_key}" >&2
 			return 1
 		fi
 		local actual_bytes
-		actual_bytes="$(wc -c < "${temp_target}")"
+		actual_bytes="$(wc -c < "${temp_target}" | tr -d '[:space:]')"
 		if [[ "${actual_bytes}" -gt "${MAX_OBJECT_BYTES}" ]]; then
 			rm -f "${temp_target}"
 			printf 'facility report photo exceeds max object size limit (%s > %s): %s\n' "${actual_bytes}" "${MAX_OBJECT_BYTES}" "${object_key}" >&2
+			return 1
+		fi
+		if [[ "${docker_status}" -ne 0 || "${head_status}" -ne 0 ]]; then
+			rm -f "${temp_target}"
+			printf 'failed to fetch facility report photo object from bucket %s: %s\n' "${PHOTO_BUCKET}" "${object_key}" >&2
 			return 1
 		fi
 		mv -f "${temp_target}" "${target_path}"
@@ -158,12 +182,18 @@ copy_object() {
 		printf 'facility report photo path escaped storage containment: %s\n' "${source_file}" >&2
 		return 1
 	fi
+	local source_bytes
+	source_bytes="$(wc -c < "${source_file}" | tr -d '[:space:]')"
+	if [[ "${source_bytes}" -gt "${MAX_OBJECT_BYTES}" ]]; then
+		printf 'facility report photo exceeds max object size limit (%s > %s): %s\n' "${source_bytes}" "${MAX_OBJECT_BYTES}" "${object_key}" >&2
+		return 1
+	fi
 	cp -P -- "${source_file}" "${target_path}"
 	chmod 600 "${target_path}"
 }
 
 mkdir -p "${objects_dir}"
-chmod 700 "${run_dir}" "${objects_dir}"
+chmod 700 "${staging_dir}" "${objects_dir}"
 
 docker compose "${compose_args[@]}" exec -T postgres sh -lc \
 	'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" "$POSTGRES_DB"' <<'SQL' > "${rows_file}"
@@ -193,10 +223,31 @@ while IFS=$'\t' read -r -u 3 report_id file_name_base64 content_type_base64 obje
 	fi
 	object_path="objects/${object_key}"
 	thumbnail_path="objects/${thumbnail_object_key}"
-	object_file="${run_dir}/${object_path}"
-	thumbnail_file="${run_dir}/${thumbnail_path}"
+	object_file="${staging_dir}/${object_path}"
+	thumbnail_file="${staging_dir}/${thumbnail_path}"
 	copy_object "${object_key}" "${object_file}"
 	copy_object "${thumbnail_object_key}" "${thumbnail_file}"
+
+	if [[ ! "${sha256}" =~ ^[A-Fa-f0-9]{64}$ ]]; then
+		printf 'invalid or missing photo_sha256 for report %s: %s\n' "${report_id}" "${sha256}" >&2
+		exit 1
+	fi
+	expected_sha256="$(printf '%s' "${sha256}" | tr '[:upper:]' '[:lower:]')"
+	actual_sha256="$(file_sha256 "${object_file}")"
+	if [[ "${actual_sha256}" != "${expected_sha256}" ]]; then
+		printf 'facility report photo sha256 mismatch for report %s (%s != %s)\n' "${report_id}" "${actual_sha256}" "${expected_sha256}" >&2
+		exit 1
+	fi
+	actual_size_bytes="$(wc -c < "${object_file}" | tr -d '[:space:]')"
+	if [[ "${actual_size_bytes}" -gt "${MAX_OBJECT_BYTES}" ]]; then
+		printf 'facility report photo exceeds max object size limit (%s > %s): %s\n' "${actual_size_bytes}" "${MAX_OBJECT_BYTES}" "${object_key}" >&2
+		exit 1
+	fi
+	if [[ ! "${size_bytes}" =~ ^[0-9]+$ || "${actual_size_bytes}" -ne "${size_bytes}" ]]; then
+		printf 'facility report photo size mismatch for report %s (%s != %s)\n' "${report_id}" "${actual_size_bytes}" "${size_bytes}" >&2
+		exit 1
+	fi
+
 	file_name="$(manifest_field "${file_name_base64}")"
 	content_type="$(manifest_field "${content_type_base64}")"
 	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
@@ -205,15 +256,26 @@ while IFS=$'\t' read -r -u 3 report_id file_name_base64 content_type_base64 obje
 		"${content_type}" \
 		"${object_key}" \
 		"${thumbnail_object_key}" \
-		"${sha256}" \
+		"${expected_sha256}" \
 		"${size_bytes}" \
 		"${object_path}" \
 		"${thumbnail_path}" >> "${manifest_file}"
 done 3< "${rows_file}"
+
+rm -f "${rows_file}"
+run_suffix="$(generate_suffix)"
+final_dir="${BACKUP_DIR}/easysubway-report-photos-${timestamp}.${run_suffix}"
+while [[ -e "${final_dir}" ]]; do
+	run_suffix="$(generate_suffix)"
+	final_dir="${BACKUP_DIR}/easysubway-report-photos-${timestamp}.${run_suffix}"
+done
+chmod 700 "${staging_dir}"
+mv "${staging_dir}" "${final_dir}"
+committed=1
 
 trap - EXIT
 cleanup
 node "${ROOT_DIR}/tools/ops/prune-sensitive-backups.mjs" \
 	--root "${BACKUP_DIR}" \
 	--retention-days "${BACKUP_RETENTION_DAYS}"
-printf 'facility report photo backup written: %s\n' "${run_dir}"
+printf 'facility report photo backup written: %s\n' "${final_dir}"

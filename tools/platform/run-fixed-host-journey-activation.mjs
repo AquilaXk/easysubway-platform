@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { lstat, link, mkdir, open, rename, unlink } from "node:fs/promises";
@@ -313,6 +313,9 @@ export function createFixedHostJourneyActivationEffects({
   host,
 }) {
   validateEffectFactory(config, adapters, host);
+  const controlToken = config.controlToken ??
+    config.ambientEnvironment?.EASYSUBWAY_JOURNEY_READINESS_CONTROL_TOKEN ??
+    randomBytes(32).toString("hex");
   return {
     acquireDeployLock: (request) => host.acquireDeployLock(request),
     verifyInputs: (request) => host.verifyInputs(request),
@@ -328,6 +331,7 @@ export function createFixedHostJourneyActivationEffects({
         operationId: input.operationId,
         trafficGeneration: input.trafficGeneration,
         serviceToken: config.serviceToken,
+        controlToken,
         currentPublicKeyPem: config.currentPublicKeyPem,
         ambientEnvironment: config.ambientEnvironment ?? process.env,
         candidateEnvironmentConsumer: (environment) =>
@@ -344,7 +348,7 @@ export function createFixedHostJourneyActivationEffects({
       baseUrl: "http://127.0.0.1:8082",
       candidateGeneration: input.candidateGeneration,
       ...config.canary,
-      serviceToken: config.serviceToken,
+      serviceToken: controlToken,
     }),
     observeCandidate: ({ runtimePath, canaryPath }) =>
       adapters.observeJourneyCandidateReadiness({
@@ -367,7 +371,7 @@ export function createFixedHostJourneyActivationEffects({
         instanceIdentity: "backend-standby",
         activationRequestIdentity: `${input.operationId}:standby`,
         trafficGeneration: input.trafficGeneration,
-        serviceToken: config.serviceToken,
+        serviceToken: controlToken,
       }),
     switchNginx: (request) => host.switchNginx(request),
     drainAndRecreateCanonical: (request) =>
@@ -379,7 +383,7 @@ export function createFixedHostJourneyActivationEffects({
         instanceIdentity: "backend",
         activationRequestIdentity: `${input.operationId}:canonical`,
         trafficGeneration: input.trafficGeneration,
-        serviceToken: config.serviceToken,
+        serviceToken: controlToken,
       }),
     removeStandby: (request) => host.removeStandby(request),
     cleanupStandby: (request) => host.cleanupStandby(request),
@@ -400,10 +404,34 @@ export function renderFixedHostNginxConfig(source, fromPort, toPort) {
   const text = new TextDecoder("utf-8", { fatal: true }).decode(source);
   const from = `proxy_pass http://127.0.0.1:${fromPort};`;
   const to = `proxy_pass http://127.0.0.1:${toPort};`;
-  if (text.split(from).length - 1 !== 3 || text.includes(to)) {
+  const directProxyCount = text.split(from).length - 1;
+  if (text.includes(to)) {
     throw typed("FIXED_HOST_PRECOMMIT_FAILED");
   }
-  return Buffer.from(text.replaceAll(from, to), "utf8");
+  const upstreamBackendProxyCount =
+    text.split("proxy_pass http://easysubway_backend;").length - 1;
+  const upstreamPattern =
+    /(upstream\s+easysubway_backend\s*\{[^}]*\bserver\s+127\.0\.0\.1:)(\d{1,5})(;[^}]*\})/g;
+  const upstreamMatches = [...text.matchAll(upstreamPattern)];
+  if (upstreamMatches.length === 0 && upstreamBackendProxyCount === 0) {
+    if (directProxyCount !== 3) {
+      throw typed("FIXED_HOST_PRECOMMIT_FAILED");
+    }
+    return Buffer.from(text.replaceAll(from, to), "utf8");
+  }
+  if (
+    upstreamMatches.length !== 1 ||
+    upstreamMatches[0][2] !== String(fromPort) ||
+    (upstreamBackendProxyCount !== 4 && upstreamBackendProxyCount !== 8) ||
+    (directProxyCount !== 3 && directProxyCount !== 4)
+  ) {
+    throw typed("FIXED_HOST_PRECOMMIT_FAILED");
+  }
+  const withUpstream = text.replace(
+    upstreamPattern,
+    (_match, prefix, _port, suffix) => `${prefix}${toPort}${suffix}`,
+  );
+  return Buffer.from(withUpstream.replaceAll(from, to), "utf8");
 }
 
 export async function runFixedHostJourneyActivation(

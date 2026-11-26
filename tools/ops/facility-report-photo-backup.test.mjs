@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -389,4 +390,62 @@ test("facility-report-photo-backup.sh prunes expired backups via prune-sensitive
   assert.equal(existsSync(expiredDir), false, "만료된 사진 백업 디렉터리는 삭제되어야 한다");
   assert.equal(existsSync(expiredArchive), false, "만료된 사진 백업 아카이브는 삭제되어야 한다");
   assert.equal(existsSync(futureDir), true, "유효 기간 내 백업 디렉터리는 유지되어야 한다");
+});
+
+test("facility-report-photo-backup.sh allows 0-row photo manifests and passes restore check", () => {
+  const sandbox = createSandbox();
+  writeFileSync(sandbox.rowsFixture, "");
+
+  const result = runPhotoBackup(sandbox);
+  assert.equal(result.status, 0, result.stderr);
+  const match = result.stdout.match(/facility report photo backup written:\s*(.+)/);
+  assert.ok(match, `unexpected stdout: ${result.stdout}`);
+  const runDir = match[1].trim();
+  assert.equal(readdirSync(sandbox.backupDir).some((name) => name.startsWith(".staging-")), false);
+
+  const check = spawnSync(process.execPath, [RESTORE_CHECK_SCRIPT, runDir], { encoding: "utf8" });
+  assert.equal(check.status, 0, check.stderr);
+  assert.match(check.stdout, /0 objects/);
+});
+
+test("facility-report-photo-backup.sh verifies photo_sha256, rejects oversized photos, and cleans staging on failure", () => {
+  const sandbox = createSandbox();
+  const actualBytes = Buffer.from("actual-photo-payload");
+  const photoKey = "reports/500/photo.jpg";
+  mkdirSync(path.join(sandbox.storageDir, "reports/500"), { recursive: true });
+  writeFileSync(path.join(sandbox.storageDir, photoKey), actualBytes);
+
+  // 1) SHA-256 mismatch fails closed with zero partial directories left in backupDir
+  writeFileSync(
+    sandbox.rowsFixture,
+    `${tsvRow({
+      reportId: "500",
+      fileName: "mismatch.jpg",
+      contentType: "image/jpeg",
+      objectKey: photoKey,
+      thumbnailKey: "",
+      payload: Buffer.from("different-payload-xx"),
+    })}\n`,
+  );
+  const mismatch = runPhotoBackup(sandbox);
+  assert.notEqual(mismatch.status, 0);
+  assert.match(mismatch.stderr, /sha256 mismatch/i);
+  assert.deepEqual(readdirSync(sandbox.backupDir), []);
+
+  // 2) Oversized photo fails closed before copy with zero partial directories left in backupDir
+  writeFileSync(
+    sandbox.rowsFixture,
+    `${tsvRow({
+      reportId: "501",
+      fileName: "oversized.jpg",
+      contentType: "image/jpeg",
+      objectKey: photoKey,
+      thumbnailKey: "",
+      payload: actualBytes,
+    })}\n`,
+  );
+  const oversized = runPhotoBackup(sandbox, { EASYSUBWAY_REPORTS_PHOTOS_MAX_OBJECT_BYTES: "8" });
+  assert.notEqual(oversized.status, 0);
+  assert.match(oversized.stderr, /exceeds max object size limit/i);
+  assert.deepEqual(readdirSync(sandbox.backupDir), []);
 });

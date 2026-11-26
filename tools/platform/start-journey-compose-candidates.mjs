@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { createHash, createPublicKey } from "node:crypto";
+import { createHash, createPublicKey, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { constants, realpathSync } from "node:fs";
 import { chmod, lstat, mkdtemp, open, rm, unlink } from "node:fs/promises";
@@ -85,6 +85,7 @@ export async function startJourneyComposeCandidates({
   operationId,
   trafficGeneration,
   serviceToken,
+  controlToken,
   currentPublicKeyPem,
   ambientEnvironment = process.env,
   candidateEnvironmentConsumer,
@@ -162,6 +163,15 @@ export async function startJourneyComposeCandidates({
       composeEnvInput.bytes,
       backendEnvInput.bytes,
     );
+    const resolvedControlToken = controlToken ??
+      ambientEnvironment?.EASYSUBWAY_JOURNEY_READINESS_CONTROL_TOKEN ??
+      randomBytes(32).toString("hex");
+    if (resolvedControlToken === serviceToken ||
+      typeof resolvedControlToken !== "string" ||
+      resolvedControlToken.length < 32 ||
+      resolvedControlToken.length > 512) {
+      throw failure("CANDIDATE_START_USAGE", 2);
+    }
     const env = candidateEnvironment({
       tuple,
       descriptorBytes: descriptorInput.bytes,
@@ -170,6 +180,7 @@ export async function startJourneyComposeCandidates({
       operationId,
       trafficGeneration,
       serviceToken,
+      controlToken: resolvedControlToken,
       currentPublicKeyPem,
       ambientEnvironment,
     });
@@ -665,6 +676,7 @@ function candidateEnvironment({
   operationId,
   trafficGeneration,
   serviceToken,
+  controlToken,
   currentPublicKeyPem,
   ambientEnvironment,
 }) {
@@ -684,6 +696,7 @@ function candidateEnvironment({
     EASYSUBWAY_JOURNEY_V3_ROUTE_BUNDLE_STARTUP_CURRENT_PUBLIC_KEY_PEM:
       currentPublicKeyPem,
     EASYSUBWAY_JOURNEY_V3_READINESS_SERVICE_TOKEN: serviceToken,
+    EASYSUBWAY_JOURNEY_V3_READINESS_CONTROL_TOKEN: controlToken,
     EASYSUBWAY_JOURNEY_V3_READINESS_RELEASE_TUPLE_SHA256:
       tuple.tupleSha256.slice("sha256:".length),
     EASYSUBWAY_JOURNEY_V3_READINESS_BACKEND_IMAGE_DIGEST:

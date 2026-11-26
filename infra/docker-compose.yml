@@ -19,7 +19,7 @@ services:
       start_period: 20s
 
   object-storage:
-    image: minio/minio:RELEASE.2025-06-13T11-33-47Z
+    image: ghcr.io/aquilaxk/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
     container_name: easysubway-object-storage
     mem_limit: 1g
     command: ["server", "/data", "--console-address", ":9001"]
@@ -41,7 +41,7 @@ services:
   # One-shot root fixup so named log volumes are writable by UID 10001
   # (empty volumes are root-owned; image chown is masked by the mount).
   backend-logs-init:
-    image: busybox:1.38.0
+    image: busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
     container_name: easysubway-backend-logs-init
     restart: "no"
     command: ["sh", "-c", "mkdir -p /logs/backend /logs/standby && chown -R 10001:10001 /logs/backend /logs/standby"]
@@ -141,7 +141,7 @@ services:
         condition: service_healthy
 
   public-edge-probe:
-    image: prom/blackbox-exporter:v0.29.1
+    image: prom/blackbox-exporter:v0.29.1@sha256:ea1c7aa3ef3f307cd03e85f34abb604478ccb90b567fc690da0cd9776da76b13
     container_name: easysubway-public-edge-probe
     mem_limit: 128m
     restart: unless-stopped
@@ -151,7 +151,7 @@ services:
   # 호스트 nginx 443의 원 서버 인증서 만료를 읽는 전용 blackbox다(platform#270). 운영 readiness를 보는 public-edge-probe와
   # 설정·수명을 분리해, 이 설정이 깨져도 readiness 감시가 같이 죽지 않는다.
   origin-certificate-probe:
-    image: prom/blackbox-exporter:v0.29.1
+    image: prom/blackbox-exporter:v0.29.1@sha256:ea1c7aa3ef3f307cd03e85f34abb604478ccb90b567fc690da0cd9776da76b13
     container_name: easysubway-origin-certificate-probe
     mem_limit: 128m
     restart: unless-stopped
@@ -166,7 +166,7 @@ services:
       - "host.docker.internal:host-gateway"
 
   docker-runtime-probe:
-    image: ghcr.io/google/cadvisor:v0.60.6
+    image: ghcr.io/google/cadvisor:v0.60.6@sha256:b8e7d1093144fd088f425ff003d75a4aa405de075db78dae3bc563730b1bd07a
     container_name: easysubway-docker-runtime-probe
     mem_limit: 512m
     restart: unless-stopped
@@ -185,7 +185,7 @@ services:
       - /dev/disk:/dev/disk:ro
 
   alertmanager:
-    image: prom/alertmanager:v0.34.2
+    image: prom/alertmanager:v0.34.2@sha256:39d8bb3966c694a124428a3a88fbcffd40bd069129ecd47c059f8a3f17c55f3b
     container_name: easysubway-alertmanager
     mem_limit: 256m
     profiles:
@@ -209,7 +209,7 @@ services:
       start_period: 20s
 
   prometheus:
-    image: prom/prometheus:v3.16.0
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
     container_name: easysubway-prometheus
     mem_limit: 2g
     profiles:
@@ -239,7 +239,7 @@ services:
       start_period: 20s
 
   loki-volume-init:
-    image: busybox:1.38.0
+    image: busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
     container_name: easysubway-loki-volume-init
     profiles:
       - observability
@@ -248,7 +248,7 @@ services:
       - loki-data:/loki
 
   loki:
-    image: grafana/loki:3.7.9
+    image: grafana/loki:3.7.9@sha256:0db216b630ae1f348a1584c67f3cead8b4c1fc839169a39501db664744158e28
     container_name: easysubway-loki
     mem_limit: 1g
     profiles:
@@ -272,7 +272,7 @@ services:
       start_period: 20s
 
   grafana:
-    image: grafana/grafana:13.3.0
+    image: grafana/grafana:13.3.0@sha256:488984b716c0862639f91a698adbe2862677a5a07bad42da5f03f3030883b205
     container_name: easysubway-grafana
     mem_limit: 512m
     profiles:
@@ -299,7 +299,7 @@ services:
       start_period: 30s
 
   alloy:
-    image: grafana/alloy:v1.21.3
+    image: grafana/alloy:v1.21.3@sha256:8ab871206bd2d8f89277f53abffee5f452a293980788d52f85fa183a87a505a4
     container_name: easysubway-alloy
     mem_limit: 512m
     restart: unless-stopped

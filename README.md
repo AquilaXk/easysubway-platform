@@ -1,8 +1,8 @@
 # EasySubway Platform
 
-### The operational foundation that keeps EasySubway deployable, verifiable, and resilient.
+### The service operations layer that keeps EasySubway available, reliable, and ready to recover.
 
-EasySubway Platform manages single-tenant container orchestration, deployment workflows, and disaster recovery for production services.
+EasySubway Platform handles automated deployment, health checks, service monitoring, and data backup for EasySubway production services.
 
 <br>
 
@@ -10,16 +10,16 @@ EasySubway Platform manages single-tenant container orchestration, deployment wo
 
 <br>
 
-## What Platform does
+## What Platform manages
 
-- **K3s deployment pipeline**: Deploys immutable container image digests to the ARM64 host without relying on floating tags.
-- **Readiness checks**: Checks database connectivity, secret bindings, and service readiness before directing live traffic.
-- **Traffic cutover**: Switches host Nginx reverse proxy routes to active NodePort services and drains retired workloads cleanly.
-- **Deterministic halts**: Stops deployment immediately when required runtime configuration or target state is missing or invalid, preventing broken live traffic.
-- **Observability and backups**: Connects Prometheus metrics, Alertmanager notifications, and backups for host databases and object storage.
+- **Predictable releases**: Rolls out reviewed backend builds and updated transit data packages smoothly without disrupting riders.
+- **Health checks**: Verifies database connectivity and service availability before routing live user traffic.
+- **Zero-downtime traffic transitions**: Switches traffic cleanly to updated service instances and retires older processes.
+- **Fail-closed safety stops**: Halts a rollout immediately when required settings or readiness conditions are not met, protecting live traffic.
+- **Monitoring and recovery**: Tracks service availability, alerts operators on anomalies, and maintains encrypted off-instance backups for rapid recovery.
 
 ## Current scope
 
-Platform runs the production Journey V3 deployment and runtime infrastructure on K3s, delivering pinned backend container images, data pack bundles, and host routing configurations.
+EasySubway Platform operates the production service environment that powers accessible subway route guidance and facility issue reporting across South Korea.
 
 Contact: [aquila@aquilaxk.site](mailto:aquila@aquilaxk.site)
