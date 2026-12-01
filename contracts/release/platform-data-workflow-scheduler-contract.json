@@ -83,14 +83,6 @@
       "githubCron": "7 * * * *"
     },
     {
-      "id": "recovered-failure-issues-close",
-      "workflow": "recovered-failure-issues-close.yml",
-      "everyHours": 1,
-      "offsetHour": 0,
-      "minute": 13,
-      "githubCron": "13 * * * *"
-    },
-    {
       "id": "kric-current-facility-refresh",
       "workflow": "kric-current-facility-refresh.yml",
       "everyHours": 2,
@@ -132,6 +124,14 @@
       "offsetHour": 0,
       "minute": 31,
       "githubCron": "31 */2 * * *"
+    },
+    {
+      "id": "incheon-current-accessibility-refresh",
+      "workflow": "incheon-current-accessibility-refresh.yml",
+      "everyHours": 2,
+      "offsetHour": 0,
+      "minute": 37,
+      "githubCron": "37 */2 * * *"
     },
     {
       "id": "datapack-expiry-alert-provider-approval",

@@ -87,7 +87,7 @@ const dispatchesOn = (id) => Array.from({ length: 24 }, (_, hour) => dueEntries(
 // automation-status-publish는 data job 가드가 봇 dispatch도 저장소 변수 DATAPACK_AUTOMATION_STATUS_PUBLISH로 거른다(data#1361). 변수가 꺼져 있으면 dispatch해도 job은 건너뛴다.
 const DISPATCH_CADENCES = [
   { workflow: "automation-status-publish.yml", everyHours: 1, minute: 7, githubCron: "7 * * * *" },
-  { workflow: "recovered-failure-issues-close.yml", everyHours: 1, minute: 13, githubCron: "13 * * * *" },
+  { workflow: "incheon-current-accessibility-refresh.yml", everyHours: 2, minute: 37, githubCron: "37 */2 * * *" },
   { workflow: "itx-current-promotion.yml", everyHours: 3, minute: 0, githubCron: "0 */3 * * *" },
 ];
 
@@ -107,9 +107,10 @@ test("정기 대상은 하루 동안 원래 주기대로 때가 된다", () => {
   assert.equal(dispatchesOn("source-derivative-rebinding"), 4);
   // #240: data#1035가 스케줄러 App의 입력 없는 dispatch를 정기 역할로 인정한 뒤 후보 갱신도 원래 2시간 주기로 깨운다.
   assert.equal(dispatchesOn("nationwide-candidate-refresh"), 12);
+  assert.equal(dispatchesOn("incheon-current-accessibility-refresh"), 12);
   assert.equal(dispatchesOn("datapack-expiry-alert-provider-approval"), 1);
   assert.deepEqual(dueEntries(contract.workflows, new Date(Date.UTC(2026, 9, 7, 18))).map(({ id }) => id).slice(0, 1), ["itx-current-promotion"]);
-  assert.deepEqual(dueEntries(contract.workflows, new Date(Date.UTC(2026, 9, 7, 1))).map(({ id }) => id), ["automation-status-publish", "recovered-failure-issues-close"]);
+  assert.deepEqual(dueEntries(contract.workflows, new Date(Date.UTC(2026, 9, 7, 1))).map(({ id }) => id), ["automation-status-publish"]);
 });
 
 // GitHub 쓰기 요청의 보조 한도(분당 약 80건)에 Job 한 번의 요청(설치 조회 1 + 토큰 발급 1 + dispatch)이 닿지 않도록 한 시간 dispatch 수를 묶는다.
@@ -119,7 +120,7 @@ test("어느 UTC 시각이든 한 Job의 dispatch 수가 보조 한도 여유 �
   const perHour = Array.from({ length: 24 }, (_, hour) => dueEntries(contract.workflows, new Date(Date.UTC(2026, 9, 7, hour))).length);
   assert.equal(Math.max(...perHour), 13, "00시·12시 UTC가 최대다");
   assert.ok(Math.max(...perHour) <= MAX_DISPATCHES_PER_HOUR);
-  assert.equal(perHour.reduce((sum, count) => sum + count, 0), 151, "하루 합계");
+  assert.equal(perHour.reduce((sum, count) => sum + count, 0), 139, "하루 합계");
 });
 
 test("렌더는 결정적이고 이름이 내용 digest에서 나오며 secret 값을 담지 않는다", () => {

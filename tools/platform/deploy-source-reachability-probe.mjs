@@ -221,7 +221,7 @@ async function collect({ kubectl, output }) {
     // 실행 중인 파드는 로그가 아직 끝나지 않았으므로 다음 수집으로 미룬다.
     if (FINISHED_PHASES.includes(phase)) finished.push(name);
   }
-  finished.sort();
+  finished.sort((a, b) => a.localeCompare(b, "en"));
   const collected = { pods: pods.length, podsRead: finished.length, podPhases: phases, records: 0, firstObservedAt: null, lastObservedAt: null };
   writeFileSync(output, "");
   try {
